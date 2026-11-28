@@ -1,5 +1,15 @@
 # AI Agent Instructions
 
+## Scientific Accuracy Is Primary
+
+Scientific accuracy takes precedence over visual smoothness, convenience, or fitting scores. Never recommend or implement any change that violates, smooths away, or fudges a real policy discontinuity, empirical fact, published source value, mathematical theorem, physical conservation law, accounting identity, ecological-economics principle, or established body of human knowledge.
+
+<!-- ecolecon-agent-memory-templates-single-source -->
+## Templates and commit messages
+
+Read repository `ecolecon-agent-memory` (`../ecolecon-agent-memory/prompt-templates/`) as the single source of truth for templates. Before every `git commit`, read and follow `../ecolecon-agent-memory/prompt-templates/commit-message-template.md` (summary of all changes first, followed by an account by file of what changed, where, and why). Do not duplicate template rules in this `AGENTS.md`; update `ecolecon-agent-memory/prompt-templates/` instead.
+<!-- /ecolecon-agent-memory-templates-single-source -->
+
 <!-- ecolecon-agent-memory-patch-template-single-source -->
 ## Shell patch-script invariant
 
