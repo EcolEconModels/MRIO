@@ -7,7 +7,7 @@ Scientific accuracy takes precedence over visual smoothness, convenience, or fit
 <!-- ecolecon-agent-memory-templates-single-source -->
 ## Templates and commit messages
 
-Read repository `ecolecon-agent-memory` (`../ecolecon-agent-memory/prompt-templates/`) as the single source of truth for templates. Before every `git commit`, read and follow `../ecolecon-agent-memory/prompt-templates/commit-message-template.md` (summary of all changes first, followed by an account by file of what changed, where, and why). Commit incrementally after each logical part of a multi-part task, running targeted, localized tests for that part before committing so changes never get mixed up. Do not duplicate template rules in this `AGENTS.md`; update `ecolecon-agent-memory/prompt-templates/` instead.
+Read repository `ecolecon-agent-memory` (`../ecolecon-agent-memory/prompt-templates/`) as the single source of truth for templates. Before every `git commit`, read and follow `../ecolecon-agent-memory/prompt-templates/commit-message-template.md` (summary of all changes first, followed by an account by file of what changed, where, and why). Commit incrementally after each logical part of a multi-part task, running targeted, localized tests for that part before committing so changes never get mixed up; at the end of the full multi-part plan, run the entire test suite for final verification before the closing commit. Do not duplicate template rules in this `AGENTS.md`; update `ecolecon-agent-memory/prompt-templates/` instead.
 <!-- /ecolecon-agent-memory-templates-single-source -->
 
 <!-- ecolecon-agent-memory-patch-template-single-source -->
