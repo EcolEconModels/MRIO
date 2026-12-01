@@ -1286,12 +1286,16 @@ def _evaluate_rcot_pricing_audit(
     mu_all = np.maximum(0.0, -np.asarray(res.ineqlin.marginals, dtype=np.float64))
     lm_xi = np.asarray(res.full_lower_marginals[:m_peer], dtype=np.float64)
 
+    n_pr = model.pressure_intensities.shape[0]
     p_vec = np.zeros(n, dtype=np.float64)
+    pr_dual_weights = np.zeros(n_pr, dtype=np.float64)
     if (not phase1_mode) and spec.objective == "min_pressure":
         p_i = spec.objective_pressure_idx
+        pr_dual_weights[p_i] += 1.0 / pr_row_scales[p_i]
         p_vec += model.pressure_intensities[p_i, :] / pr_row_scales[p_i]
         if spec.secondary_pressure_idx is not None and spec.augmecon_eps > 0.0:
             s_i = spec.secondary_pressure_idx
+            pr_dual_weights[s_i] += spec.augmecon_eps / pr_row_scales[s_i]
             p_vec += spec.augmecon_eps * (model.pressure_intensities[s_i, :] / pr_row_scales[s_i])
 
     for tag, r0, r1, rsc in eq_meta:
@@ -1302,6 +1306,7 @@ def _evaluate_rcot_pricing_audit(
             p_vec[frozen_idx] += pi_blk
         elif tag.startswith("pr_eq_"):
             p_i = int(tag.split("_")[2])
+            pr_dual_weights[p_i] += float(pi_blk[0]) / rsc
             p_vec += (float(pi_blk[0]) / rsc) * model.pressure_intensities[p_i, :]
         elif tag == "x_act_def":
             p_vec[ctx.active_cols] -= pi_blk
@@ -1325,6 +1330,7 @@ def _evaluate_rcot_pricing_audit(
             p_vec -= np.asarray(spec.sign_guard_matrix.T.dot(mu_blk), dtype=np.float64).reshape(-1)
         elif tag.startswith("pr_ub_"):
             p_i = int(tag.split("_")[2])
+            pr_dual_weights[p_i] += float(mu_blk[0]) / rsc
             p_vec += (float(mu_blk[0]) / rsc) * model.pressure_intensities[p_i, :]
 
     w_adj, _, _ = solve_leontief_sparse(model.A0, p_vec, transpose=True, tol=1.0e-11)
@@ -1332,8 +1338,14 @@ def _evaluate_rcot_pricing_audit(
     max_act_dual_err = 0.0
     for o_i, opt in enumerate(ctx.flat_peers):
         uw = np.asarray(ctx.U_lift_mats[opt.act_pos].T.dot(w_adj), dtype=np.float64).reshape(-1)
+        rc_direct = (
+            float(np.dot(pr_dual_weights, opt.pressure_intensities - model.pressure_intensities[:, opt.col_j]))
+            if ctx.comove_direct_intensities
+            else 0.0
+        )
         rc_f = (
             float(np.dot(uw, opt.db_col))
+            + rc_direct
             + mu_rec * opt.recipe_l1_dist
             + float(mu_adopt[opt.act_pos])
             + float(mu_dhist[opt.act_pos]) * opt.recipe_l1_dist
@@ -1365,7 +1377,7 @@ def _evaluate_rcot_pricing_audit(
             peer_mode=ctx.peer_mode, min_peer_output=ctx.min_peer_output,
             min_peer_global_share=ctx.min_peer_global_share,
             min_nonzero_inputs=ctx.min_nonzero_inputs, max_peers=ctx.max_peers,
-            comove_direct_intensities=False,
+            comove_direct_intensities=ctx.comove_direct_intensities,
         )
         if not opts_j:
             continue
@@ -1381,7 +1393,12 @@ def _evaluate_rcot_pricing_audit(
         best_gain = 0.0
         x_scale = max(float(recon_x1[j]) if recon_x1 is not None else 0.0, float(model.x0[j]))
         for opt_o in opts_j:
-            rc_o = float(np.dot(uw_j, opt_o.db_col)) + mu_rec * opt_o.recipe_l1_dist
+            rc_direct_o = (
+                float(np.dot(pr_dual_weights, opt_o.pressure_intensities - model.pressure_intensities[:, j]))
+                if ctx.comove_direct_intensities
+                else 0.0
+            )
+            rc_o = float(np.dot(uw_j, opt_o.db_col)) + rc_direct_o + mu_rec * opt_o.recipe_l1_dist
             if rc_o < best_rc:
                 best_rc = rc_o
                 cap_frac = min(spec.nu, float(env.delta_hist[j]) / max(opt_o.recipe_l1_dist, 1.0e-12))
@@ -1782,7 +1799,7 @@ def solve_rcot_lp(
         # Infeasible master -> Phase-I feasibility-restoration pricing when enable_pricing=True!
         if not res.success or res.x is None:
             is_infeas = int(res.status) == 2
-            if is_infeas and enable_pricing and use_rec and not cur_ctx.comove_direct_intensities and not phase1_attempted:
+            if is_infeas and enable_pricing and use_rec and not phase1_attempted:
                 phase1_attempted = True
                 eq_slack_rows: list[int] = []
                 for tag, r0, r1, _ in eq_meta:
@@ -1931,7 +1948,6 @@ def solve_rcot_lp(
         if (
             enable_pricing
             and use_rec
-            and not cur_ctx.comove_direct_intensities
             and recon.min_x1_all >= -tols.x1_min
             and hasattr(res, "eqlin") and res.eqlin is not None
             and hasattr(res, "ineqlin") and res.ineqlin is not None
@@ -1985,7 +2001,7 @@ def solve_rcot_lp(
 
         if not val_rep.passed:
             final_status = "validation_failed"
-        elif enable_pricing and use_rec and not cur_ctx.comove_direct_intensities:
+        elif enable_pricing and use_rec:
             if pricing_certified:
                 final_status = "full_library_certified"
             elif pricing_checked and math.isfinite(pricing_dual_err) and pricing_dual_err <= tols.pricing_dual_check_tol:

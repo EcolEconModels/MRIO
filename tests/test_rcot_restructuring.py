@@ -368,3 +368,18 @@ def test_lexicographic_optimization_and_symmetric_comoving_sda() -> None:
         # With comove_direct_intensities=True and active peer adoption, direct intensity term is genuinely active
         if sr_lex.active_nonbaseline_options > 0:
             assert np.isfinite(pr_d["theta"])
+
+    # Also verify full-library pricing works accurately when comove_direct_intensities=True!
+    init_cm = np.array([0, 1], dtype=np.int64)
+    E_cm = np.eye(n, dtype=np.float64)[:, init_cm]
+    W_cm = solve_adjoint_leontief_parallel(model.A0, E_cm, workers=2)
+    ctx_cm_small = build_rcot_active_context(
+        model, active_cols=init_cm, W_act=W_cm, primary_product_mask=prim_mask,
+        comove_direct_intensities=True, min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sr_cm_cert, _ = solve_rcot_lp(
+        model, ctx_cm_small, env, spec, enable_pricing=True, max_pricing_rounds=15, pricing_batch_size=5, workers=2,
+    )
+    assert sr_cm_cert.status == "full_library_certified"
+    assert sr_cm_cert.pricing_certified is True
+    assert sr_cm_cert.pricing_dual_check_err <= DEFAULT_RCOT_TOLERANCES.pricing_dual_check_tol
