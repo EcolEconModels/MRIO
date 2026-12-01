@@ -156,6 +156,14 @@ bash scripts/pipelines/at_2021_energy_green_brown.sh
 
 The 2021 release validates both source-account conservation and transformation coherence. The hard failure criterion is total-scale consistency, while `mapped_output_consistency.csv` records the scaled sector-by-sector comparison for inspection.
 
+## Generic RCOT Optimization and Multi-Pressure Extension SDA
+
+Reusable Rectangular Choice-of-Technology (RCOT) optimization and multi-pressure structural decomposition live in:
+- `src/ecolecon_mrio/rcot.py`: dataset-agnostic sparse Leontief solvers (`solve_leontief_sparse`), Collatz–Wielandt productivity certification (`certify_productivity_collatz_wielandt`), active-cell final-use distribution (`build_active_uniform_dfin`), fixed-sourcing peer-recipe lifting (`build_supplier_lift_matrix`), incremental column generation with HiGHS restricted-master dual-objective auditing (`reconstruct_highs_dual_audit`, `solve_rcot_lp`), exact two-stage lexicographic optimization (`solve_lexicographic_rcot_lp`), and independent reconstructed-state validation (`validate_rcot_solution`). Numerical full-library optimality and Phase-I infeasibility bounds are certified subject to stated HiGHS solver tolerances.
+- `src/ecolecon_mrio/mrio_extension_sda.py`: exact symmetric average-polar multi-pressure SDA (`exact_symmetric_multi_pressure_sda`), including co-moving direct environmental intensities.
+
+**Retired API note:** `ecolecon_mrio.inverse_mechanism_frontier` (previously an experimental flow-space LP module) has been retired and superseded by `ecolecon_mrio.rcot`.
+
 <!-- wp4-region-pipeline -->
 ### Region-aware fuels/fuels-more production path
 

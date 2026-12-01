@@ -314,6 +314,9 @@ class RcotSolveResult:
     primal_bound: float = math.nan
     dual_bound: float = math.nan
     optimality_gap: float = math.nan
+    restricted_dual_obj: float = math.nan
+    primal_dual_gap: float = math.nan
+    dual_feasibility_err: float = math.nan
     pricing_eta_max: float = math.nan
     phase1_primal_obj: float = math.nan
     phase1_dual_lower_bound: float = math.nan
@@ -1627,13 +1630,108 @@ def run_linprog_highs(
         full_x = np.zeros(n_full, dtype=np.float64)
         full_x[keep_idx] = np.asarray(res.x, dtype=np.float64)
         res.x = full_x
+        keep_mask = np.zeros(n_full, dtype=bool)
+        keep_mask[keep_idx] = True
+        res.active_var_mask = keep_mask
         if hasattr(res, "lower") and res.lower is not None and res.lower.marginals is not None:
             full_lm = np.zeros(n_full, dtype=np.float64)
             full_lm[keep_idx] = np.asarray(res.lower.marginals, dtype=np.float64)
             res.full_lower_marginals = full_lm
         else:
             res.full_lower_marginals = None
+        if hasattr(res, "upper") and res.upper is not None and res.upper.marginals is not None:
+            full_um = np.zeros(n_full, dtype=np.float64)
+            full_um[keep_idx] = np.asarray(res.upper.marginals, dtype=np.float64)
+            res.full_upper_marginals = full_um
+        else:
+            res.full_upper_marginals = None
     return res
+
+
+def reconstruct_highs_dual_audit(
+    *,
+    c: np.ndarray,
+    A_eq: csr_matrix | csc_matrix | None,
+    b_eq: np.ndarray | None,
+    A_ub: csr_matrix | csc_matrix | None,
+    b_ub: np.ndarray | None,
+    bounds: Sequence[tuple[float | None, float | None]],
+    res: Any,
+) -> tuple[float, float, float]:
+    """Reconstruct restricted-master dual objective ``D_K``, primal-dual gap, and dual-feasibility error.
+
+    For ``min c^T x`` subject to ``A_eq x = b_eq``, ``A_ub x <= b_ub``, ``l <= x <= u``,
+    SciPy HiGHS returns marginals ``y_eq``, ``y_ub <= 0``, ``s_L >= 0``, ``s_U <= 0`` satisfying
+    stationarity ``c_k = (A_eq^T y_eq + A_ub^T y_ub + s_L + s_U)_k`` on all non-eliminated
+    variables, with dual objective:
+    ``D_K = y_eq^T b_eq + y_ub^T b_ub + sum_{l_k finite} l_k s_{L,k} + sum_{u_k finite} u_k s_{U,k}``.
+
+    These establish numerical optimality bounds subject to HiGHS solver tolerances
+    (not exact rational-arithmetic certificates).
+    """
+    if not (
+        getattr(res, "success", False)
+        and getattr(res, "fun", None) is not None
+        and getattr(res, "full_lower_marginals", None) is not None
+        and getattr(res, "full_upper_marginals", None) is not None
+    ):
+        return math.nan, math.nan, math.nan
+
+    c_arr = np.asarray(c, dtype=np.float64).reshape(-1)
+    n_full = c_arr.size
+    keep_mask = getattr(res, "active_var_mask", None)
+    if keep_mask is None:
+        keep_mask = np.array(
+            [not (lo == 0.0 and hi == 0.0) for lo, hi in bounds], dtype=bool,
+        )
+    sL = np.asarray(res.full_lower_marginals, dtype=np.float64).reshape(-1)
+    sU = np.asarray(res.full_upper_marginals, dtype=np.float64).reshape(-1)
+
+    dual_obj = 0.0
+    grad = np.zeros(n_full, dtype=np.float64)
+    sign_viol = 0.0
+
+    if A_eq is not None and b_eq is not None and b_eq.size > 0:
+        if getattr(res, "eqlin", None) is None or res.eqlin.marginals is None:
+            return math.nan, math.nan, math.nan
+        yeq = np.asarray(res.eqlin.marginals, dtype=np.float64).reshape(-1)
+        beq = np.asarray(b_eq, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(yeq)):
+            return math.nan, math.nan, math.nan
+        dual_obj += float(np.dot(yeq, beq))
+        grad += np.asarray(A_eq.T.dot(yeq), dtype=np.float64).reshape(-1)
+
+    if A_ub is not None and b_ub is not None and b_ub.size > 0:
+        if getattr(res, "ineqlin", None) is None or res.ineqlin.marginals is None:
+            return math.nan, math.nan, math.nan
+        yub = np.asarray(res.ineqlin.marginals, dtype=np.float64).reshape(-1)
+        bub = np.asarray(b_ub, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(yub)):
+            return math.nan, math.nan, math.nan
+        dual_obj += float(np.dot(yub, bub))
+        grad += np.asarray(A_ub.T.dot(yub), dtype=np.float64).reshape(-1)
+        sign_viol = max(sign_viol, float(np.max(np.maximum(0.0, yub), initial=0.0)))
+
+    for k in np.flatnonzero(keep_mask).tolist():
+        lo, hi = bounds[k]
+        if lo is not None and math.isfinite(float(lo)):
+            dual_obj += float(lo) * float(sL[k])
+            sign_viol = max(sign_viol, float(max(0.0, -sL[k])))
+        else:
+            sign_viol = max(sign_viol, abs(float(sL[k])))
+        if hi is not None and math.isfinite(float(hi)):
+            dual_obj += float(hi) * float(sU[k])
+            sign_viol = max(sign_viol, float(max(0.0, sU[k])))
+        else:
+            sign_viol = max(sign_viol, abs(float(sU[k])))
+
+    if np.any(keep_mask):
+        stat_err = float(np.max(np.abs(c_arr[keep_mask] - (grad[keep_mask] + sL[keep_mask] + sU[keep_mask]))))
+    else:
+        stat_err = 0.0
+    dual_feas_err = max(stat_err, sign_viol)
+    primal_dual_gap = abs(float(res.fun) - dual_obj)
+    return dual_obj, primal_dual_gap, dual_feas_err
 
 
 def _evaluate_rcot_pricing_audit(
@@ -2298,11 +2396,13 @@ def solve_rcot_lp(
                     ).tocsr() if n_a_ub else csr_matrix((A_ub_mat.shape[0], n_art))
                     c_p1 = np.concatenate([np.zeros(n_vars, dtype=np.float64), np.ones(n_art, dtype=np.float64)])
                     bnds_p1 = list(bounds) + [(0.0, None)] * n_art
+                    A_ub_p1 = cast(csr_matrix, hstack([A_ub_mat, ub_art], format="csr"))
+                    A_eq_p1 = cast(csr_matrix, hstack([A_eq_mat, eq_art], format="csr"))
                     res_p1 = run_linprog_highs(
                         c=c_p1,
-                        A_ub=hstack([A_ub_mat, ub_art], format="csr"),
+                        A_ub=A_ub_p1,
                         b_ub=b_ub_vec,
-                        A_eq=hstack([A_eq_mat, eq_art], format="csr"),
+                        A_eq=A_eq_p1,
                         b_eq=b_eq_vec,
                         bounds=bnds_p1,
                         prefer_ipm=True,
@@ -2328,8 +2428,14 @@ def solve_rcot_lp(
                             pricing_min_rc = min_rc
                             pricing_neg_rc_count = neg_cnt
                             pricing_eta_max = eta_max
-                            if d_err <= tols.pricing_dual_check_tol and math.isfinite(eta_max):
-                                phase1_dual_lb = p1_val - eta_max * B_tilde
+                            p1_dual_obj, p1_pd_gap, p1_dfeas = reconstruct_highs_dual_audit(
+                                c=c_p1, A_eq=A_eq_p1, b_eq=b_eq_vec,
+                                A_ub=A_ub_p1, b_ub=b_ub_vec, bounds=bnds_p1, res=res_p1,
+                            )
+                            dual_ok_p1 = math.isfinite(p1_dual_obj) and math.isfinite(p1_dfeas) and p1_dfeas <= 1.0e-4
+                            if d_err <= tols.pricing_dual_check_tol and math.isfinite(eta_max) and dual_ok_p1:
+                                p1_base = min(p1_dual_obj, p1_val)
+                                phase1_dual_lb = p1_base - eta_max * B_tilde
                                 # Full-library infeasibility requires a strictly positive full-library lower bound!
                                 if p1_val > 1.0e-7 and phase1_dual_lb > 1.0e-7:
                                     return (
@@ -2345,6 +2451,9 @@ def solve_rcot_lp(
                                             pricing_added_cols=pricing_added, active_cols_final=k_act,
                                             active_nonbaseline_options=0, solve_seconds=perf_counter() - t0,
                                             peak_rss_mb=_peak_rss_mb(),
+                                            restricted_dual_obj=p1_dual_obj,
+                                            primal_dual_gap=p1_pd_gap,
+                                            dual_feasibility_err=p1_dfeas,
                                             pricing_eta_max=eta_max,
                                             phase1_primal_obj=phase1_primal_obj,
                                             phase1_dual_lower_bound=phase1_dual_lb,
@@ -2483,39 +2592,46 @@ def solve_rcot_lp(
         primal_bound = obj_v
         dual_bound = obj_v if (not use_rec) else math.nan
         optimality_gap = 0.0 if (not use_rec) else math.nan
+        rm_dual_obj, rm_pd_gap, rm_dfeas = reconstruct_highs_dual_audit(
+            c=c_obj, A_eq=A_eq_mat, b_eq=b_eq_vec, A_ub=A_ub_mat, b_ub=b_ub_vec,
+            bounds=bounds, res=res,
+        )
+        rm_dual_ok = math.isfinite(rm_dual_obj) and math.isfinite(rm_dfeas) and rm_dfeas <= 1.0e-4
+        # Base restricted-master lower bound for minimization uses reconstructed dual objective D_K!
+        rm_dual_base = min(rm_dual_obj, float(res.fun)) if rm_dual_ok else math.nan
 
         def _compute_dual_bound_from_eta(
             eta_val: float,
             *,
-            _res_fun: float = float(res.fun),
+            _dual_base: float = rm_dual_base,
             _B_tilde: float = B_tilde,
             _primal: float = primal_bound,
             _pr_scales: np.ndarray = pr_row_scales,
             _va0: float = va0,
         ) -> tuple[float, float]:
-            if not math.isfinite(eta_val) or not math.isfinite(_res_fun):
+            if not math.isfinite(eta_val) or not math.isfinite(_dual_base):
                 return math.nan, math.nan
             delta_lp = eta_val * _B_tilde
             if spec.objective == "min_primary_stretch":
-                db = max(0.0, min(_primal, _res_fun - delta_lp))
+                db = max(0.0, min(_primal, _dual_base - delta_lp))
                 return db, max(0.0, _primal - db)
             if spec.objective == "min_pressure":
                 if spec.secondary_pressure_idx is not None and spec.augmecon_eps > 0.0:
                     return math.nan, math.nan
                 p_i_loc = spec.objective_pressure_idx
                 rsc_loc = float(_pr_scales[p_i_loc])
-                db = min(_primal, (_res_fun - delta_lp) * S * rsc_loc)
+                db = min(_primal, (_dual_base - delta_lp) * S * rsc_loc)
                 return db, max(0.0, _primal - db)
             if spec.objective == "max_va":
                 if abs(_va0) <= 1.0e-12:
                     return math.nan, math.nan
-                db = max(_primal, (-_res_fun + delta_lp) * S / _va0)
+                db = max(_primal, (-_dual_base + delta_lp) * S / _va0)
                 return db, max(0.0, db - _primal)
             if spec.objective == "min_product_fd":
-                db = min(_primal, (_res_fun - delta_lp) * S)
+                db = min(_primal, (_dual_base - delta_lp) * S)
                 return db, max(0.0, _primal - db)
             if spec.objective == "max_product_fd":
-                db = max(_primal, (-_res_fun + delta_lp) * S)
+                db = max(_primal, (-_dual_base + delta_lp) * S)
                 return db, max(0.0, db - _primal)
             return math.nan, math.nan
 
@@ -2618,6 +2734,9 @@ def solve_rcot_lp(
                 primal_bound=primal_bound,
                 dual_bound=dual_bound,
                 optimality_gap=optimality_gap,
+                restricted_dual_obj=rm_dual_obj,
+                primal_dual_gap=rm_pd_gap,
+                dual_feasibility_err=rm_dfeas,
                 pricing_eta_max=pricing_eta_max,
                 phase1_primal_obj=phase1_primal_obj,
                 phase1_dual_lower_bound=phase1_dual_lb,
@@ -2740,6 +2859,9 @@ def solve_lexicographic_rcot_lp(
             primal_bound=math.nan,
             dual_bound=sr1.dual_bound,
             optimality_gap=math.nan,
+            restricted_dual_obj=sr2.restricted_dual_obj,
+            primal_dual_gap=_combine_max_finite(sr1.primal_dual_gap, sr2.primal_dual_gap),
+            dual_feasibility_err=_combine_max_finite(sr1.dual_feasibility_err, sr2.dual_feasibility_err),
             pricing_eta_max=_combine_max_finite(sr1.pricing_eta_max, sr2.pricing_eta_max),
             phase1_primal_obj=sr2.phase1_primal_obj,
             phase1_dual_lower_bound=sr2.phase1_dual_lower_bound,
@@ -2796,6 +2918,9 @@ def solve_lexicographic_rcot_lp(
         primal_bound=val2_p1,
         dual_bound=sr1.dual_bound,
         optimality_gap=p1_gap,
+        restricted_dual_obj=sr1.restricted_dual_obj,
+        primal_dual_gap=_combine_max_finite(sr1.primal_dual_gap, sr2.primal_dual_gap),
+        dual_feasibility_err=_combine_max_finite(sr1.dual_feasibility_err, sr2.dual_feasibility_err),
         pricing_eta_max=_combine_max_finite(sr1.pricing_eta_max, sr2.pricing_eta_max),
         primary_status=sr1.status,
         secondary_status=sr2.status,

@@ -773,3 +773,53 @@ def test_independent_validator_and_fixed_secondary_fd() -> None:
     assert "recipe_identity_ok" in rep_corrupt.failed_checks
     assert "supplier_lift_ok" in rep_corrupt.failed_checks
     assert "raw_lp_ok" in rep_corrupt.failed_checks
+
+
+def test_reconstructed_highs_dual_objective_and_primal_dual_audit() -> None:
+    """Verify restricted-master dual objective D_K, primal-dual agreement, and dual feasibility audit."""
+    from ecolecon_mrio.rcot import reconstruct_highs_dual_audit
+
+    c = np.array([2.0, 3.0, -1.0], dtype=np.float64)
+    A_eq = csr_matrix(np.array([[1.0, 1.0, 1.0]], dtype=np.float64))
+    b_eq = np.array([5.0], dtype=np.float64)
+    A_ub = csr_matrix(np.array([[1.0, -1.0, 0.0], [0.0, 1.0, 2.0]], dtype=np.float64))
+    b_ub = np.array([2.0, 6.0], dtype=np.float64)
+    bounds = [(0.5, 4.0), (0.0, 3.0), (0.0, 5.0)]
+    res = run_linprog_highs(c=c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds)
+    assert res.success
+    d_obj, pd_gap, d_feas = reconstruct_highs_dual_audit(
+        c=c, A_eq=A_eq, b_eq=b_eq, A_ub=A_ub, b_ub=b_ub, bounds=bounds, res=res,
+    )
+    assert abs(d_obj - float(res.fun)) < 1.0e-9
+    assert pd_gap < 1.0e-9
+    assert d_feas < 1.0e-9
+
+    # Confirm solve_rcot_lp populates finite restricted_dual_obj, tiny primal_dual_gap & dual_feasibility_err
+    model, env = _toy_mrio(seed=53)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.04 * X0_p[0], -0.04 * X0_p[1]], dtype=np.float64)
+    init_cols = np.array([0, 1, 2], dtype=np.int64)
+    W_init = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, init_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model, active_cols=init_cols, W_act=W_init, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=1,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+        primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+    )
+    sr, _ = solve_rcot_lp(model, ctx, env, spec, enable_pricing=True, max_pricing_rounds=10, pricing_batch_size=8, workers=2)
+    assert sr.status == "full_library_certified"
+    assert np.isfinite(sr.restricted_dual_obj)
+    assert np.isfinite(sr.primal_dual_gap) and sr.primal_dual_gap < 1.0e-6
+    assert np.isfinite(sr.dual_feasibility_err) and sr.dual_feasibility_err < 1.0e-6
+    assert np.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-6
+
