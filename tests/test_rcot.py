@@ -1,9 +1,13 @@
 """Unit and adversarial tests for ``ecolecon_mrio.rcot`` and symmetric multi-pressure SDA."""
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
+import pytest
 from scipy.sparse import csr_matrix
 
+import ecolecon_mrio.rcot as rcot_mod
 from ecolecon_mrio import (
     DEFAULT_RCOT_TOLERANCES,
     RcotEnvelope,
@@ -13,8 +17,10 @@ from ecolecon_mrio import (
     build_uniform_final_use_operator,
     certify_productivity_collatz_wielandt,
     exact_symmetric_multi_pressure_sda,
+    expand_rcot_active_context,
     is_valid_primal_optimum,
     reconstruct_rcot_state,
+    run_linprog_highs,
     solve_adjoint_leontief_parallel,
     solve_leontief_sparse,
     solve_lexicographic_rcot_lp,
@@ -220,15 +226,16 @@ def test_phase1_infeasibility_certification_and_rescue() -> None:
     assert sr_r.status == "infeasible_restricted"
     assert sr_r.pricing_certified is False
 
-    # With Phase-I pricing -> certifies infeasible_full_library_certified!
+    # With Phase-I pricing -> certifies infeasible_full_library_certified via strictly positive dual lower bound!
     sr_c, _ = solve_rcot_lp(
         model, ctx_small, env, spec_imp, enable_pricing=True, max_pricing_rounds=15, pricing_batch_size=8, workers=2,
     )
     assert sr_c.status == "infeasible_full_library_certified"
     assert sr_c.pricing_certified is True
-    assert sr_c.pricing_neg_rc_count == 0
+    assert sr_c.phase1_primal_obj > 1.0e-7
+    assert sr_c.phase1_dual_lower_bound > 1.0e-7
 
-    # Phase-I rescue test: construct a target achievable ONLY by adopting an omitted column's peer recipe!
+    # Phase-I gap & rescue test: construct a target achievable ONLY by adopting an omitted column's peer recipe!
     env_tight = RcotEnvelope(
         F_plus=np.zeros_like(env.F_plus),
         F_minus=np.zeros_like(env.F_minus),
@@ -267,6 +274,18 @@ def test_phase1_infeasibility_certification_and_rescue() -> None:
     )
     sr_r0, _ = solve_rcot_lp(model, ctx_col0, env_tight, spec_rescue, enable_pricing=False, workers=2)
     assert sr_r0.status == "infeasible_restricted"
+
+    # Phase-I gap check (max_pricing_rounds=0): restricted Phase-I optimum is > 0,
+    # YET full-library Phase-I dual lower bound <= 0, so it MUST NOT certify infeasibility!
+    sr_gap, _ = solve_rcot_lp(
+        model, ctx_col0, env_tight, spec_rescue, enable_pricing=True, max_pricing_rounds=0, workers=2,
+    )
+    assert sr_gap.phase1_primal_obj > 1.0e-7
+    assert sr_gap.phase1_dual_lower_bound <= 1.0e-7
+    assert sr_gap.status == "infeasible_pricing_round_limit"
+    assert sr_gap.pricing_certified is False
+
+    # Allowing pricing rounds adds omitted column 2 and restores full-library-certified feasibility!
     sr_rescued, ctx_rescued = solve_rcot_lp(
         model, ctx_col0, env_tight, spec_rescue, enable_pricing=True, max_pricing_rounds=15, pricing_batch_size=4, workers=2,
     )
@@ -383,3 +402,374 @@ def test_lexicographic_optimization_and_symmetric_comoving_sda() -> None:
     assert sr_cm_cert.status == "full_library_certified"
     assert sr_cm_cert.pricing_certified is True
     assert sr_cm_cert.pricing_dual_check_err <= DEFAULT_RCOT_TOLERANCES.pricing_dual_check_tol
+
+
+def test_lexicographic_omitted_recipe_improves_stage2_and_certifies_both_stages() -> None:
+    """Adversarial test: Stage 1 is certified at init_cols, while an omitted recipe strictly improves Stage 2."""
+    model_base, env = _toy_mrio(seed=31)
+    n = model_base.x0.size
+    n_p = model_base.R.shape[0]
+    row_prod = model_base.R.tocsc().indices
+
+    # Make primary pressure P1 depend ONLY on product 0 (which is locked by C_tgt),
+    # so EVERY feasible solution has identical Delta P1 -> Stage 1 certifies at K=1 with 0 added cols!
+    # Meanwhile secondary pressure P0 is high on product 1 -> omitted columns strictly reduce P0!
+    pr_custom = model_base.pressure_intensities.copy()
+    pr_custom[1, :] = 0.0
+    pr_custom[1, row_prod == 0] = 1.0
+    W_pr_custom = solve_adjoint_leontief_parallel(model_base.A0, pr_custom.T, workers=2)
+    model = replace(
+        model_base,
+        pressure_intensities=pr_custom,
+        baseline_pressure_totals=pr_custom @ model_base.x0,
+        W_pressures=W_pr_custom,
+    )
+
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.04 * X0_p[0], -0.04 * X0_p[1]], dtype=np.float64)
+
+    init_cols = np.array([0], dtype=np.int64)
+    E_init = np.zeros((n, 1), dtype=np.float64)
+    E_init[0, 0] = 1.0
+    W_init = solve_adjoint_leontief_parallel(model.A0, E_init, workers=2)
+    ctx_small = build_rcot_active_context(
+        model, active_cols=init_cols, W_act=W_init, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=1,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.25, recipe_lambda=1.0,
+        primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+    )
+
+    # With max_pricing_rounds=0: Stage 1 certifies, Stage 2 detects omitted negative reduced costs -> NOT certified!
+    sr_lim, _ = solve_lexicographic_rcot_lp(
+        model, ctx_small, env, spec, secondary_pressure_idx=0,
+        enable_pricing=True, max_pricing_rounds=0, pricing_batch_size=4, workers=2,
+    )
+    assert sr_lim.primary_status == "full_library_certified"
+    assert sr_lim.secondary_status == "pricing_round_limit_reached"
+    assert sr_lim.status == "pricing_round_limit_reached"
+    assert sr_lim.pricing_certified is False
+    assert sr_lim.primary_lock_verified is True
+
+    # With pricing rounds enabled: Stage 2 adds omitted recipes and strictly improves P0 without worsening P1!
+    sr_cert, ctx_exp = solve_lexicographic_rcot_lp(
+        model, ctx_small, env, spec, secondary_pressure_idx=0,
+        enable_pricing=True, max_pricing_rounds=15, pricing_batch_size=5, workers=2,
+    )
+    assert sr_cert.status == "full_library_certified"
+    assert sr_cert.primary_status == "full_library_certified"
+    assert sr_cert.secondary_status == "full_library_certified"
+    assert sr_cert.pricing_certified is True
+    assert sr_cert.primary_lock_verified is True
+    assert ctx_exp.active_cols.size > init_cols.size
+    assert sr_cert.secondary_objective_value < sr_lim.secondary_objective_value - 1.0e-3
+    assert sr_cert.primary_objective_value <= sr_lim.primary_objective_value + sr_cert.primary_lock_tol
+    assert np.isfinite(sr_cert.primary_dual_bound)
+    assert np.isfinite(sr_cert.secondary_dual_bound)
+    assert sr_cert.secondary_dual_bound <= sr_cert.secondary_objective_value + 1.0e-6
+
+
+def test_lexicographic_stage2_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adversarial test: Stage 2 failure or lock violation MUST NOT silently return Stage 1 as valid."""
+    model, env = _toy_mrio(seed=37)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.03 * X0_p[0], -0.03 * X0_p[1]], dtype=np.float64)
+
+    act_cols = np.array([0, 1], dtype=np.int64)
+    W_act = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, act_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model, active_cols=act_cols, W_act=W_act, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=1,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+        primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+    )
+
+    real_solve = rcot_mod.solve_rcot_lp
+    call_count = {"n": 0}
+
+    def _fail_stage2(*args, **kwargs):
+        call_count["n"] += 1
+        sr, c_out = real_solve(*args, **kwargs)
+        if call_count["n"] == 2:
+            return replace(sr, status="validation_failed", reconstructed=None, pricing_certified=False), c_out
+        return sr, c_out
+
+    monkeypatch.setattr(rcot_mod, "solve_rcot_lp", _fail_stage2)
+    sr_fail, _ = solve_lexicographic_rcot_lp(
+        model, ctx, env, spec, secondary_pressure_idx=0, enable_pricing=False, workers=2,
+    )
+    assert sr_fail.status == "lexicographic_stage2_failed:validation_failed"
+    assert is_valid_primal_optimum(sr_fail.status) is False
+    assert sr_fail.reconstructed is None
+    assert sr_fail.pricing_certified is False
+    assert sr_fail.primary_status == "restricted_optimal"
+    assert sr_fail.secondary_status == "validation_failed"
+    assert sr_fail.primary_lock_verified is False
+
+    # Also test lock violation: Stage 2 succeeds but returns a state violating the primary lock!
+    call_count["n"] = 0
+
+    def _violate_lock_stage2(*args, **kwargs):
+        call_count["n"] += 1
+        sr, c_out = real_solve(*args, **kwargs)
+        if call_count["n"] == 2 and sr.reconstructed is not None:
+            bad_dp = sr.reconstructed.delta_pressures.copy()
+            bad_dp[1] += 1000.0
+            bad_rec = replace(sr.reconstructed, delta_pressures=bad_dp)
+            return replace(sr, reconstructed=bad_rec), c_out
+        return sr, c_out
+
+    monkeypatch.setattr(rcot_mod, "solve_rcot_lp", _violate_lock_stage2)
+    sr_lock, _ = solve_lexicographic_rcot_lp(
+        model, ctx, env, spec, secondary_pressure_idx=0, enable_pricing=False, workers=2,
+    )
+    assert sr_lock.status == "lexicographic_lock_violated"
+    assert is_valid_primal_optimum(sr_lock.status) is False
+    assert sr_lock.reconstructed is None
+    assert sr_lock.primary_lock_verified is False
+
+
+def test_run_linprog_highs_all_fixed_variables_infeasibility() -> None:
+    """All-fixed-variable LPs (including z=0, z=1) must verify original constraints and reject infeasibility."""
+    # Infeasible equality: z = 0 AND z = 1
+    res_bad_eq = run_linprog_highs(
+        c=np.array([1.0]),
+        A_ub=None, b_ub=None,
+        A_eq=csr_matrix(np.array([[1.0]])), b_eq=np.array([1.0]),
+        bounds=[(0.0, 0.0)],
+    )
+    assert res_bad_eq.success is False
+    assert int(res_bad_eq.status) == 2
+    assert res_bad_eq.x is None
+
+    # Infeasible inequality: z = 0 AND z <= -1
+    res_bad_ub = run_linprog_highs(
+        c=np.array([1.0]),
+        A_ub=csr_matrix(np.array([[1.0]])), b_ub=np.array([-1.0]),
+        A_eq=None, b_eq=None,
+        bounds=[(0.0, 0.0)],
+    )
+    assert res_bad_ub.success is False
+    assert int(res_bad_ub.status) == 2
+
+    # Feasible all-zero
+    res_ok_zero = run_linprog_highs(
+        c=np.array([2.0]),
+        A_ub=csr_matrix(np.array([[1.0]])), b_ub=np.array([0.0]),
+        A_eq=csr_matrix(np.array([[1.0]])), b_eq=np.array([0.0]),
+        bounds=[(0.0, 0.0)],
+    )
+    assert res_ok_zero.success is True
+    assert np.allclose(res_ok_zero.x, [0.0])
+    assert res_ok_zero.fun == 0.0
+
+    # Nonzero fixed variable: feasible vs infeasible
+    res_nz_ok = run_linprog_highs(
+        c=np.array([3.0]),
+        A_ub=None, b_ub=None,
+        A_eq=csr_matrix(np.array([[1.0]])), b_eq=np.array([2.0]),
+        bounds=[(2.0, 2.0)],
+    )
+    assert res_nz_ok.success is True and np.isclose(res_nz_ok.fun, 6.0)
+
+    res_nz_bad = run_linprog_highs(
+        c=np.array([3.0]),
+        A_ub=None, b_ub=None,
+        A_eq=csr_matrix(np.array([[1.0]])), b_eq=np.array([3.0]),
+        bounds=[(2.0, 2.0)],
+    )
+    assert res_nz_bad.success is False and int(res_nz_bad.status) == 2
+
+    # Inconsistent lo > hi
+    res_incons = run_linprog_highs(
+        c=np.array([1.0]), A_ub=None, b_ub=None, A_eq=None, b_eq=None, bounds=[(2.0, 1.0)],
+    )
+    assert res_incons.success is False and int(res_incons.status) == 2
+
+
+def test_quantitative_dual_bounds_and_incremental_context_expansion() -> None:
+    """Verify primal/dual intervals bracket full optimum across objectives & incremental expansion matches rebuild."""
+    model, env = _toy_mrio(seed=41)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.05 * X0_p[0], -0.05 * X0_p[1]], dtype=np.float64)
+
+    init_cols = np.array([0, 1], dtype=np.int64)
+    W_init = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, init_cols], workers=2)
+    ctx_small = build_rcot_active_context(
+        model, active_cols=init_cols, W_act=W_init, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+
+    # Incremental context expansion must match fresh full rebuild to machine precision!
+    add_cols = [2, 3, 8, 9]
+    ctx_inc = expand_rcot_active_context(model, ctx_small, add_cols, workers=2)
+    all_cols = np.concatenate([init_cols, np.asarray(add_cols, dtype=np.int64)])
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_fresh = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    assert np.allclose(ctx_inc.M_act_xi, ctx_fresh.M_act_xi, atol=1.0e-12)
+    assert np.allclose(ctx_inc.M_press_xi, ctx_fresh.M_press_xi, atol=1.0e-12)
+    assert np.allclose(ctx_inc.M_act_p, ctx_fresh.M_act_p, atol=1.0e-12)
+    assert np.allclose(ctx_inc.M_act_s, ctx_fresh.M_act_s, atol=1.0e-12)
+    assert np.allclose(ctx_inc.rec_dists, ctx_fresh.rec_dists, atol=1.0e-12)
+
+    # Check quantitative primal/dual intervals on min_primary_stretch, min_pressure, max_va, min/max_product_fd!
+    test_specs = [
+        ("min", RcotLPProblemSpec(
+            objective="min_primary_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0, secondary_lambda_cap=1.0,
+        )),
+        ("min", RcotLPProblemSpec(
+            objective="min_pressure", objective_pressure_idx=0, target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+            primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+        )),
+        ("max", RcotLPProblemSpec(
+            objective="max_va", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+            primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+        )),
+        ("min", RcotLPProblemSpec(
+            objective="min_product_fd", objective_product_idx=2, target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+            primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+        )),
+        ("max", RcotLPProblemSpec(
+            objective="max_product_fd", objective_product_idx=2, target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+            primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+        )),
+    ]
+    for sense, sp in test_specs:
+        sr_0, _ = solve_rcot_lp(model, ctx_small, env, sp, enable_pricing=True, max_pricing_rounds=0, workers=2)
+        sr_full, _ = solve_rcot_lp(model, ctx_small, env, sp, enable_pricing=True, max_pricing_rounds=20, workers=2)
+        assert sr_full.status == "full_library_certified"
+        assert sr_full.validation is not None and sr_full.validation.passed
+        assert np.isfinite(sr_0.primal_bound) and np.isfinite(sr_0.dual_bound)
+        assert sr_0.optimality_gap >= -1.0e-12
+        if sense == "min":
+            assert sr_0.dual_bound <= sr_full.objective_value + 1.0e-5
+            assert sr_full.objective_value <= sr_0.primal_bound + 1.0e-5
+        else:
+            assert sr_0.primal_bound <= sr_full.objective_value + 1.0e-5
+            assert sr_full.objective_value <= sr_0.dual_bound + 1.0e-5
+
+
+def test_independent_validator_and_fixed_secondary_fd() -> None:
+    """Verify independent validator checks (NaN, stretch, recipe balance, primary floor, raw LP) & fixed_secondary_fd."""
+    model, env = _toy_mrio(seed=43)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.03 * X0_p[0], -0.03 * X0_p[1]], dtype=np.float64)
+
+    act_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_act = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, act_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model, active_cols=act_cols, W_act=W_act, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+
+    # 1. Fixed secondary final demand inside the complete LP (uniform scaling g = -0.05)
+    s_idx = np.flatnonzero(~prim_mask)
+    fixed_s = -0.05 * model.F0_pos[s_idx]
+    spec_fix = RcotLPProblemSpec(
+        objective="min_primary_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=False, allow_secondary_fd=True, fixed_secondary_fd=fixed_s,
+    )
+    sr_fix, _ = solve_rcot_lp(model, ctx, env, spec_fix, enable_pricing=False, workers=2)
+    assert is_valid_primal_optimum(sr_fix.status)
+    assert sr_fix.reconstructed is not None
+    assert sr_fix.validation is not None and sr_fix.validation.passed
+    assert np.allclose(sr_fix.dF_secondary, fixed_s, atol=1.0e-6)
+    assert sr_fix.reconstructed.max_fd_agg_error < 1.0e-8
+    assert sr_fix.reconstructed.max_recipe_balance_error < 1.0e-8
+    assert sr_fix.reconstructed.max_supplier_lift_error < 1.0e-8
+
+    # 2. Primary-product protected_floor_mask must be enforced by BOTH solver and validator!
+    prot_prim = np.zeros(n_p, dtype=bool)
+    prot_prim[1] = True  # protect primary product 1 from contracting
+    spec_prot = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0, target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+        protected_floor_mask=prot_prim,
+    )
+    # Validator must catch primary floor violation on sr_fix (where dF_primary[1] < 0)
+    rep_prot = validate_rcot_solution(
+        model, ctx, env, sr_fix.reconstructed, spec_prot,
+        xi_opt=sr_fix.xi_opt, dF_primary=sr_fix.dF_primary, dF_secondary=sr_fix.dF_secondary,
+        primary_stretch_opt=sr_fix.primary_stretch_opt,
+        lp_obj_reconstructed_units=float(sr_fix.reconstructed.delta_pressures[0]),
+    )
+    if sr_fix.dF_primary[1] < -DEFAULT_RCOT_TOLERANCES.envelope_abs:
+        assert rep_prot.passed is False
+        assert "floors_and_caps_ok" in rep_prot.failed_checks
+
+    # 3. Independent checks must catch NaN, mismatched stretch, corrupted recipe balance, and raw negative LP vars!
+    recon = sr_fix.reconstructed
+    bad_nan_dp = recon.delta_pressures.copy()
+    bad_nan_dp[0] = np.nan
+    rep_nan = validate_rcot_solution(
+        model, ctx, env, replace(recon, delta_pressures=bad_nan_dp),
+        replace(spec_fix, pressure_upper_bounds={0: 0.0}),
+        xi_opt=sr_fix.xi_opt, dF_primary=sr_fix.dF_primary, dF_secondary=sr_fix.dF_secondary,
+        primary_stretch_opt=sr_fix.primary_stretch_opt, lp_obj_reconstructed_units=sr_fix.primary_stretch_opt,
+    )
+    assert rep_nan.passed is False
+    assert "finite_ok" in rep_nan.failed_checks
+    assert "pressure_bounds_ok" in rep_nan.failed_checks
+
+    # Mismatched min_primary_stretch LP objective vs independent recon.lambda_primary_realized
+    rep_stretch = validate_rcot_solution(
+        model, ctx, env, recon, spec_fix,
+        xi_opt=sr_fix.xi_opt, dF_primary=sr_fix.dF_primary, dF_secondary=sr_fix.dF_secondary,
+        primary_stretch_opt=recon.lambda_primary_realized + 2.0,
+        lp_obj_reconstructed_units=recon.lambda_primary_realized + 2.0,
+    )
+    assert rep_stretch.passed is False
+    assert "objective_agreement_ok" in rep_stretch.failed_checks
+
+    # Corrupted recipe-balance, fd-aggregation, supplier-lift, and raw negative LP variable
+    rep_corrupt = validate_rcot_solution(
+        model, ctx, env,
+        replace(recon, max_fd_agg_error=5.0, max_recipe_balance_error=5.0, max_supplier_lift_error=1.0e-3),
+        spec_fix,
+        xi_opt=sr_fix.xi_opt, dF_primary=sr_fix.dF_primary, dF_secondary=sr_fix.dF_secondary,
+        primary_stretch_opt=recon.lambda_primary_realized,
+        lp_obj_reconstructed_units=recon.lambda_primary_realized,
+        raw_lp_x=np.array([-0.5, 0.0]),
+    )
+    assert rep_corrupt.passed is False
+    assert "fd_agg_ok" in rep_corrupt.failed_checks
+    assert "recipe_identity_ok" in rep_corrupt.failed_checks
+    assert "supplier_lift_ok" in rep_corrupt.failed_checks
+    assert "raw_lp_ok" in rep_corrupt.failed_checks
