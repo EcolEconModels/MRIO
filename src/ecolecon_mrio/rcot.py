@@ -1,23 +1,25 @@
-"""Generic sparse RCOT + final-demand column-generation optimization and SDA for MRIOs.
+"""Rectangular Choice-of-Technology (RCOT) linear programming for sparse MRIOs.
 
-This module is deliberately agnostic to specific datasets (EXIOBASE, WIOD, EORA,
-Eurostat, synthetic), sector taxonomies, IAM scenarios, and plotting.  It provides
-reusable, fail-closed mathematical primitives for static flow-balanced multi-regional
-input-output (MRIO) restructuring:
+This module is agnostic to specific datasets (EXIOBASE, WIOD, EORA, Eurostat,
+synthetic), sector taxonomies, IAM scenarios, and plotting. It provides
+reusable, fail-closed mathematical primitives for static flow-balanced
+multi-regional input-output (MRIO) choice-of-technology optimization:
 
-1. Sparse Leontief solvers with honestly separated linear-residual and Neumann-series
+1. Sparse Leontief solvers with separated linear-residual and Neumann-series
    convergence flags, plus an exact Collatz-Wielandt productivity certificate
    (``rho(A) < 1``) for non-negative technical matrices.
-2. Active-cell uniform final-use distribution operator ``D^fin``, fixed bilateral
-   supplier-share lifting ``U_j``, and hygiene-filtered observed peer-recipe libraries
+2. Product aggregation ``product_aggregation_matrix``, active-cell uniform
+   final-use distribution operator ``D^fin``, fixed bilateral supplier-share
+   lifting ``U_j``, and hygiene-filtered observed peer-recipe libraries
    (cost-share-conserving or unrescaled).
 3. L0-reduced Rectangular Choice-of-Technology (RCOT) + final-demand linear
    programming with exact auxiliary output variables, inner lazy ``x_1 >= 0``
    cutting planes, outer Phase-I infeasibility-certificate pricing, Phase-II
    reduced-cost pricing with guaranteed final audit, exact 2-stage lexicographic
    tie-breaking, and central fail-closed reconstructed-state validation.
-4. Exact symmetric multi-pressure average-polar structural decomposition (SDA)
-   supporting both fixed and co-moving counterfactual direct intensities.
+
+Exact symmetric multi-pressure structural decomposition (SDA) lives alongside
+extension SDA in ``ecolecon_mrio.mrio_extension_sda``.
 """
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ from time import perf_counter
 from typing import Any, cast
 
 import numpy as np
+import pandas as pd
 from scipy.optimize import linprog
 from scipy.sparse import coo_matrix, csc_matrix, csr_matrix, eye, hstack, vstack
 from scipy.sparse.linalg import bicgstab, spsolve
@@ -50,6 +53,33 @@ def is_valid_primal_optimum(status: str) -> bool:
 def _peak_rss_mb() -> float:
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return float(ru) / (1024.0 * 1024.0) if sys.platform == "darwin" else float(ru) / 1024.0
+
+
+def product_aggregation_matrix(
+    index: pd.MultiIndex,
+    *,
+    sector_level: str | int = "sector",
+) -> tuple[csr_matrix, pd.Index]:
+    """Build sparse product-aggregation operator ``R in {0,1}^{P x N}`` from a region-sector index.
+
+    Preserves the first-seen product order in ``index`` so ``R @ x`` aggregates
+    regional flows to global product totals without dense temporaries.
+    """
+    if not isinstance(index, pd.MultiIndex):
+        raise TypeError("product_aggregation_matrix requires a pandas MultiIndex(region, sector)")
+    level = sector_level if (isinstance(sector_level, str) and sector_level in index.names) else (
+        1 if isinstance(sector_level, str) else int(sector_level)
+    )
+    sectors = index.get_level_values(level)
+    unique_products = pd.Index(dict.fromkeys(sectors.tolist()), name=sectors.name or "sector")
+    pos = {prod: idx for idx, prod in enumerate(unique_products.tolist())}
+    row_idx = np.fromiter((pos[s] for s in sectors.tolist()), dtype=np.int64, count=len(index))
+    col_idx = np.arange(len(index), dtype=np.int64)
+    R = csr_matrix(
+        (np.ones(len(index), dtype=np.float64), (row_idx, col_idx)),
+        shape=(len(unique_products), len(index)),
+    )
+    return R, unique_products
 
 
 # ============================================================================
@@ -2106,79 +2136,3 @@ def solve_lexicographic_rcot_lp(
         dual_summary=sr1.dual_summary,
     )
     return merged, ctx2
-
-
-# ============================================================================
-# Exact Symmetric Multi-Pressure Average-Polar SDA (Fixed & Co-Moving)
-# ============================================================================
-
-
-def exact_symmetric_multi_pressure_sda(
-    *,
-    A0: csr_matrix,
-    A1: csr_matrix,
-    x0: np.ndarray,
-    x1: np.ndarray,
-    y0: np.ndarray,
-    y1: np.ndarray,
-    dA_inp: csr_matrix,
-    dA_src: csr_matrix,
-    intensities_0: Mapping[str, np.ndarray],
-    intensities_1: Mapping[str, np.ndarray] | None = None,
-) -> dict[str, Any]:
-    """Exact symmetric average-polar output & multi-pressure SDA (fixed or co-moving theta).
-
-    For every named pressure with baseline intensity ``theta_0`` and counterfactual
-    intensity ``theta_1`` (defaulting to ``theta_0``), decomposes::
-
-        Delta P = theta_1^T x_1 - theta_0^T x_0
-                = 0.5*(theta_0 + theta_1)^T (dx_y + dx_A_inp + dx_A_src)
-                  + (theta_1 - theta_0)^T * 0.5*(x_0 + x_1)
-
-    with machine-precision zero residual.
-    """
-    dx_obs = x1 - x0
-    x_bar = 0.5 * (x0 + x1)
-    dy = y1 - y0
-
-    L0_dy, _, _ = solve_leontief_sparse(A0, dy)
-    L1_dy, _, _ = solve_leontief_sparse(A1, dy)
-    dx_y = 0.5 * (L0_dy + L1_dy)
-
-    L0_dAi_x1, _, _ = solve_leontief_sparse(A0, np.asarray(dA_inp.dot(x1)).reshape(-1))
-    L1_dAi_x0, _, _ = solve_leontief_sparse(A1, np.asarray(dA_inp.dot(x0)).reshape(-1))
-    dx_Ai = 0.5 * (L0_dAi_x1 + L1_dAi_x0)
-
-    L0_dAs_x1, _, _ = solve_leontief_sparse(A0, np.asarray(dA_src.dot(x1)).reshape(-1))
-    L1_dAs_x0, _, _ = solve_leontief_sparse(A1, np.asarray(dA_src.dot(x0)).reshape(-1))
-    dx_As = 0.5 * (L0_dAs_x1 + L1_dAs_x0)
-
-    sda_x_res = float(np.max(np.abs(dx_obs - (dx_y + dx_Ai + dx_As)), initial=0.0))
-    tot_l1 = max(1.0e-12, float(np.abs(dx_y).sum() + np.abs(dx_Ai).sum() + np.abs(dx_As).sum()))
-
-    pressures_out: dict[str, dict[str, float]] = {}
-    for pname, th0 in intensities_0.items():
-        th0_a = np.asarray(th0, dtype=np.float64)
-        th1_a = np.asarray(intensities_1[pname], dtype=np.float64) if (intensities_1 is not None and pname in intensities_1) else th0_a
-        th_bar = 0.5 * (th0_a + th1_a)
-        p_y = float(np.dot(th_bar, dx_y))
-        p_Ai = float(np.dot(th_bar, dx_Ai))
-        p_As = float(np.dot(th_bar, dx_As))
-        p_th = float(np.dot(th1_a - th0_a, x_bar))
-        p_obs = float(np.dot(th1_a, x1) - np.dot(th0_a, x0))
-        pressures_out[pname] = {
-            "obs": p_obs,
-            "y": p_y,
-            "A_inp": p_Ai,
-            "A_src": p_As,
-            "theta": p_th,
-            "residual": p_obs - (p_y + p_Ai + p_As + p_th),
-        }
-
-    return {
-        "sda_x_max_residual": sda_x_res,
-        "sda_x_l1_demand_share": float(np.abs(dx_y).sum()) / tot_l1,
-        "sda_x_l1_recipe_share": float(np.abs(dx_Ai).sum()) / tot_l1,
-        "sda_x_l1_sourcing_share": float(np.abs(dx_As).sum()) / tot_l1,
-        "pressures": pressures_out,
-    }

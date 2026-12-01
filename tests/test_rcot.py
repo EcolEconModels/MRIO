@@ -1,4 +1,4 @@
-"""Unit and adversarial tests for ``ecolecon_mrio.rcot_restructuring``."""
+"""Unit and adversarial tests for ``ecolecon_mrio.rcot`` and symmetric multi-pressure SDA."""
 from __future__ import annotations
 
 import numpy as np
