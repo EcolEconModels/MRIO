@@ -629,7 +629,7 @@ def eligible_peer_recipes_for_column(
 
         if peer_mode == "cost_share_conserving":
             b_tilde = b_p * (chi_j / chi_p)
-        elif peer_mode == "unrescaled":
+        elif peer_mode in ("unrescaled", "unrescaled_20pct"):
             if abs(chi_p - chi_j) > 0.20 * chi_j:
                 continue
             b_tilde = b_p.copy()
