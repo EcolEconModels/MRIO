@@ -1012,3 +1012,41 @@ def test_omitted_cell_lagrangian_dual_bound_exactness_across_objectives() -> Non
                 assert sr_lag.optimality_gap < sr_eta.optimality_gap
 
 
+def test_fixed_secondary_fd_zero_historical_minus_passes_validation() -> None:
+    """fixed_secondary_fd bypasses the secondary envelope, so zero F_minus (lam_s=inf) must still validate."""
+    model, env_base = _toy_mrio(seed=89)
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    s_idx = np.flatnonzero(~prim_mask)
+    F_minus_zero = env_base.F_minus.copy()
+    F_minus_zero[s_idx[0]] = 0.0
+    env = replace(env_base, F_minus=F_minus_zero)
+
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(model.x0.size)[:, all_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+
+    fixed_s = -0.02 * np.maximum(model.F0_pos[s_idx], 0.0)
+    assert fixed_s[0] < -1.0e-6
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=False, allow_secondary_fd=True, nu=0.0, recipe_lambda=0.0,
+        primary_lambda_cap=5.0, secondary_lambda_cap=0.0,
+        fixed_secondary_fd=fixed_s,
+    )
+    sr, _ = solve_rcot_lp(model, ctx, env, spec, enable_pricing=False, workers=1)
+    assert is_valid_primal_optimum(sr.status), f"Expected valid optimum, got {sr.status}: {sr.validation}"
+    assert sr.validation is not None and sr.validation.passed
+    assert sr.reconstructed is not None and np.isinf(sr.reconstructed.lambda_secondary_realized)
+
+
+

@@ -1598,7 +1598,11 @@ def validate_rcot_solution(
         and math.isfinite(recon.va_change_frac)
         and math.isfinite(recon.lambda_rec_realized)
         and math.isfinite(recon.lambda_primary_realized)
-        and math.isfinite(recon.lambda_secondary_realized)
+        and (
+            (not math.isnan(recon.lambda_secondary_realized))
+            if spec.fixed_secondary_fd is not None
+            else math.isfinite(recon.lambda_secondary_realized)
+        )
         and math.isfinite(recon.max_balance_error)
         and math.isfinite(recon.max_fd_agg_error)
         and math.isfinite(recon.max_recipe_balance_error)
@@ -1919,9 +1923,19 @@ def run_linprog_highs(
                 },
             )
         if not res.success and int(res.status) != 2:
-            res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs")
+            res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs-ds")
+        if not res.success and int(res.status) != 2:
+            res = linprog(
+                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                method="highs-ds", options={"presolve": False},
+            )
     else:
-        res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs")
+        res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs-ds")
+        if not res.success and int(res.status) != 2:
+            res = linprog(
+                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                method="highs-ds", options={"presolve": False},
+            )
 
     if res.success and res.x is not None:
         full_x = np.zeros(n_full, dtype=np.float64)
@@ -2624,6 +2638,8 @@ def solve_rcot_lp(
     phase1_attempted = False
     phase1_primal_obj = math.nan
     phase1_dual_lb = math.nan
+    simplex_retry_done = False
+    force_simplex_next = False
 
     row_prod = model.R.tocsc().indices
     chi_all = np.sum(model.B0, axis=0)
@@ -3025,8 +3041,9 @@ def solve_rcot_lp(
 
         res = run_linprog_highs(
             c=c_obj, A_ub=A_ub_mat, b_ub=b_ub_vec, A_eq=A_eq_mat, b_eq=b_eq_vec,
-            bounds=bounds, prefer_ipm=use_rec,
+            bounds=bounds, prefer_ipm=(use_rec and not force_simplex_next),
         )
+        force_simplex_next = False
 
         # Infeasible master -> Phase-I feasibility-restoration pricing with quantitative dual lower bound!
         if not res.success or res.x is None:
@@ -3487,6 +3504,11 @@ def solve_rcot_lp(
             A_ub=A_ub_mat, b_ub=b_ub_vec, bounds=bounds,
         )
         dual_sum = _extract_rcot_dual_summary(model, cur_ctx, res=res, eq_meta=eq_meta, ub_meta=ub_meta)
+
+        if (not val_rep.passed) and use_rec and (not simplex_retry_done):
+            simplex_retry_done = True
+            force_simplex_next = True
+            continue
 
         if not val_rep.passed:
             final_status = "validation_failed"
