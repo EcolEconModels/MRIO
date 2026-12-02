@@ -2575,6 +2575,7 @@ def solve_rcot_lp(
     pricing_mode: str = "peer",
     pricing_gap_abs_tol: float = 0.0,
     pricing_gap_rel_tol: float = 0.0,
+    max_active_cols: int = 0,
     lagrangian_dual_iters: int = 5,
     dual_bound_check_interval: int = 3,
     tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
@@ -2628,6 +2629,66 @@ def solve_rcot_lp(
     chi_all = np.sum(model.B0, axis=0)
     x0_prod = np.asarray(model.R.dot(model.x0), dtype=np.float64).reshape(-1)
     cols_by_prod = [np.flatnonzero(row_prod == pid) for pid in range(n_prod)]
+
+    def _expand_from_pool(
+        ctx_in: RcotActiveContext,
+        pool_in: Sequence[tuple[float, float, int, int]],
+    ) -> tuple[RcotActiveContext, int]:
+        """Expand ``ctx_in`` from ``pool_in`` respecting ``pricing_mode`` and optional ``max_active_cols`` cap.
+
+        When ``max_active_cols > 0`` and ``pricing_mode == 'peer'``, once
+        ``active_cols.size`` reaches ``max_active_cols``, omitted peer options on
+        already-active columns STILL enter (zero new rows), while new columns are
+        capped.  The full-library Lagrangian dual bound ALWAYS audits all cells.
+        """
+        if not pool_in:
+            return ctx_in, 0
+        if pricing_mode == "peer":
+            if max_active_cols > 0:
+                act_set = {int(c) for c in ctx_in.active_cols.tolist()}
+                new_col_budget = max(0, int(max_active_cols) - len(act_set))
+                chosen_pairs: list[tuple[int, int]] = []
+                added_new_cols: set[int] = set()
+                for item in pool_in:
+                    cj_i, pc_i = int(item[2]), int(item[3])
+                    if cj_i in act_set or cj_i in added_new_cols:
+                        chosen_pairs.append((cj_i, pc_i))
+                    elif len(added_new_cols) < new_col_budget:
+                        added_new_cols.add(cj_i)
+                        chosen_pairs.append((cj_i, pc_i))
+                    if len(chosen_pairs) >= pricing_batch_size:
+                        break
+            else:
+                chosen_pairs = [(int(c[2]), int(c[3])) for c in pool_in[:pricing_batch_size]]
+            if not chosen_pairs:
+                return ctx_in, 0
+            m_prev = len(ctx_in.flat_peers)
+            ctx_out = expand_rcot_active_peers(model, ctx_in, chosen_pairs, workers=workers)
+            return ctx_out, max(0, len(ctx_out.flat_peers) - m_prev)
+
+        # Legacy column-level expansion
+        act_set = {int(c) for c in ctx_in.active_cols.tolist()}
+        cap_new = (
+            max(0, int(max_active_cols) - len(act_set))
+            if max_active_cols > 0
+            else pricing_batch_size
+        )
+        limit = min(pricing_batch_size, cap_new)
+        if limit <= 0:
+            return ctx_in, 0
+        enter_cols: list[int] = []
+        seen_new: set[int] = set()
+        for item in pool_in:
+            cj_i = int(item[2])
+            if cj_i not in act_set and cj_i not in seen_new:
+                seen_new.add(cj_i)
+                enter_cols.append(cj_i)
+                if len(enter_cols) >= limit:
+                    break
+        if not enter_cols:
+            return ctx_in, 0
+        ctx_out = expand_rcot_active_context(model, ctx_in, enter_cols, workers=workers)
+        return ctx_out, len(enter_cols)
 
     while True:
         k_act = cur_ctx.active_cols.size
@@ -3076,17 +3137,12 @@ def solve_rcot_lp(
                                     )
                                 pool = cands if cands else eta_cands
                                 if pool and pricing_rounds < max_pricing_rounds:
-                                    if pricing_mode == "peer":
-                                        enter_pairs = [(c[2], c[3]) for c in pool[:pricing_batch_size]]
-                                        cur_ctx = expand_rcot_active_peers(model, cur_ctx, enter_pairs, workers=workers)
-                                        pricing_added += len(enter_pairs)
-                                    else:
-                                        enter_cols = [c[2] for c in pool[:pricing_batch_size]]
-                                        cur_ctx = expand_rcot_active_context(model, cur_ctx, enter_cols, workers=workers)
-                                        pricing_added += len(enter_cols)
-                                    pricing_rounds += 1
-                                    phase1_attempted = False
-                                    continue
+                                    cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                                    if n_added > 0:
+                                        pricing_added += n_added
+                                        pricing_rounds += 1
+                                        phase1_attempted = False
+                                        continue
                                 st_inf = (
                                     "infeasible_pricing_round_limit"
                                     if p1_val > 1.0e-7
@@ -3326,16 +3382,11 @@ def solve_rcot_lp(
                         if not already_done:
                             pool = cands if cands else eta_cands
                             if pool:
-                                if pricing_mode == "peer":
-                                    enter_pairs = [(c[2], c[3]) for c in pool[:pricing_batch_size]]
-                                    cur_ctx = expand_rcot_active_peers(model, cur_ctx, enter_pairs, workers=workers)
-                                    pricing_added += len(enter_pairs)
-                                else:
-                                    enter_cols = [c[2] for c in pool[:pricing_batch_size]]
-                                    cur_ctx = expand_rcot_active_context(model, cur_ctx, enter_cols, workers=workers)
-                                    pricing_added += len(enter_cols)
-                                pricing_rounds += 1
-                                continue
+                                cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                                if n_added > 0:
+                                    pricing_added += n_added
+                                    pricing_rounds += 1
+                                    continue
 
         # FULL INDEPENDENT RECONSTRUCTION (always executed on every returned state!)
         if use_rec and A0_csc_cached is None:
@@ -3415,16 +3466,11 @@ def solve_rcot_lp(
                 elif pricing_rounds < max_pricing_rounds:
                     pool = cands if cands else eta_cands
                     if pool:
-                        if pricing_mode == "peer":
-                            enter_pairs = [(c[2], c[3]) for c in pool[:pricing_batch_size]]
-                            cur_ctx = expand_rcot_active_peers(model, cur_ctx, enter_pairs, workers=workers)
-                            pricing_added += len(enter_pairs)
-                        else:
-                            enter_cols = [c[2] for c in pool[:pricing_batch_size]]
-                            cur_ctx = expand_rcot_active_context(model, cur_ctx, enter_cols, workers=workers)
-                            pricing_added += len(enter_cols)
-                        pricing_rounds += 1
-                        continue
+                        cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                        if n_added > 0:
+                            pricing_added += n_added
+                            pricing_rounds += 1
+                            continue
                     pricing_certified = False
                 else:
                     pricing_certified = False
