@@ -823,3 +823,192 @@ def test_reconstructed_highs_dual_objective_and_primal_dual_audit() -> None:
     assert np.isfinite(sr.dual_feasibility_err) and sr.dual_feasibility_err < 1.0e-6
     assert np.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-6
 
+
+def test_replace_csc_columns_fast_matches_dense_and_lil() -> None:
+    """Fast contiguous-slice CSC column replacement matches tolil() bit-for-bit."""
+    from ecolecon_mrio import replace_csc_columns_fast
+
+    rng = np.random.default_rng(71)
+    A_dense = rng.uniform(0.0, 1.0, size=(24, 24))
+    A_dense[A_dense < 0.65] = 0.0
+    A0_csc = csr_matrix(A_dense).tocsc()
+
+    updates = {
+        0: np.zeros(24, dtype=np.float64),
+        5: rng.uniform(0.0, 2.0, size=24),
+        19: np.where(np.arange(24) % 3 == 0, 0.42, 0.0),
+        23: np.linspace(0.1, 2.4, 24),
+    }
+    A_ref = A_dense.copy()
+    for cj, col_v in updates.items():
+        A_ref[:, cj] = col_v
+
+    A1_csc, A1_csr = replace_csc_columns_fast(A0_csc, updates)
+    assert np.allclose(A1_csc.toarray(), A_ref, atol=0.0, rtol=0.0)
+    assert np.allclose(A1_csr.toarray(), A_ref, atol=0.0, rtol=0.0)
+
+
+def test_peer_level_column_generation_and_explicit_peer_reconstruction() -> None:
+    """Peer-level CG from initial_peers_per_col=1 matches full-library optimum and reconstructs cleanly."""
+    from ecolecon_mrio import expand_rcot_active_peers
+
+    model, env = _toy_mrio(seed=61)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.04 * X0_p[0], -0.04 * X0_p[1]], dtype=np.float64)
+
+    # Full-library ground truth (all active cells, all peers)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_full = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.20, recipe_lambda=1.0,
+        primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+    )
+    sr_full, _ = solve_rcot_lp(model, ctx_full, env, spec, enable_pricing=False, workers=2)
+    assert sr_full.status == "restricted_optimal"
+
+    # Seed with only 2 cells and 1 peer per cell, then run peer-level CG!
+    seed_cols = np.array([0, 1], dtype=np.int64)
+    W_seed = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, seed_cols], workers=2)
+    ctx_lean = build_rcot_active_context(
+        model, active_cols=seed_cols, W_act=W_seed, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2, initial_peers_per_col=1,
+    )
+    assert len(ctx_lean.flat_peers) <= 2
+
+    sr_cg, ctx_cg = solve_rcot_lp(
+        model, ctx_lean, env, spec,
+        enable_pricing=True, max_pricing_rounds=20, pricing_batch_size=4,
+        pricing_mode="peer", workers=2,
+    )
+    assert sr_cg.status == "full_library_certified"
+    assert sr_cg.pricing_certified is True
+    assert sr_cg.pricing_neg_rc_count == 0
+    assert abs(sr_cg.objective_value - sr_full.objective_value) < 1.0e-5
+    assert sr_cg.validation is not None and sr_cg.validation.passed is True
+
+    # Deterministic reconstruction via explicit_peer_pairs must yield identical optimum!
+    pairs = sorted((int(o.col_j), int(o.peer_col)) for o in ctx_cg.flat_peers)
+    sorted_cols = np.array(sorted(int(c) for c in ctx_cg.active_cols.tolist()), dtype=np.int64)
+    W_rec = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, sorted_cols], workers=2)
+    ctx_rebuilt = build_rcot_active_context(
+        model, active_cols=sorted_cols, W_act=W_rec, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2, explicit_peer_pairs=pairs,
+    )
+    assert sorted((int(o.col_j), int(o.peer_col)) for o in ctx_rebuilt.flat_peers) == pairs
+    sr_rebuilt, _ = solve_rcot_lp(model, ctx_rebuilt, env, spec, enable_pricing=False, workers=2)
+    assert abs(sr_rebuilt.objective_value - sr_full.objective_value) < 1.0e-5
+
+    # Explicit unit check: expand_rcot_active_peers adding a 2nd peer to an already-active col adds 0 rows!
+    k_before = ctx_lean.active_cols.size
+    m_before = len(ctx_lean.flat_peers)
+    c0_all = [o for o in ctx_full.flat_peers if o.col_j == 0]
+    c0_have = {o.peer_col for o in ctx_lean.flat_peers if o.col_j == 0}
+    extra_c0 = [o.peer_col for o in c0_all if o.peer_col not in c0_have]
+    if extra_c0:
+        ctx_add1 = expand_rcot_active_peers(model, ctx_lean, [(0, extra_c0[0])], workers=2)
+        assert ctx_add1.active_cols.size == k_before
+        assert len(ctx_add1.flat_peers) == m_before + 1
+
+
+def test_omitted_cell_lagrangian_dual_bound_exactness_across_objectives() -> None:
+    """Adversarial test: omitted-cell Lagrangian dual bound is valid vs full-library exact optimum across ALL objectives."""
+    model, env_base = _toy_mrio(seed=73)
+    # Make H_rec_all very slack (10x) so naive eta*H_rec bound is loose while local cell caps govern!
+    env = replace(env_base, H_rec_all=env_base.H_rec_all * 10.0)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.05 * X0_p[0], -0.05 * X0_p[1]], dtype=np.float64)
+
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=2)
+    seed_cols = np.array([0, 1, 2], dtype=np.int64)
+    W_seed = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, seed_cols], workers=2)
+
+    for comove in (False, True):
+        ctx_full = build_rcot_active_context(
+            model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+            min_peer_output=1.0, min_nonzero_inputs=2, comove_direct_intensities=comove,
+        )
+        ctx_small = build_rcot_active_context(
+            model, active_cols=seed_cols, W_act=W_seed, primary_product_mask=prim_mask,
+            min_peer_output=1.0, min_nonzero_inputs=2, comove_direct_intensities=comove,
+        )
+
+        # Test min_pressure, min_primary_stretch, max_va, min_product_fd, max_product_fd!
+        specs = [
+            ("min_pressure", RcotLPProblemSpec(
+                objective="min_pressure", objective_pressure_idx=0,
+                target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+                allow_recipes=True, allow_secondary_fd=True, nu=0.15, recipe_lambda=1.0,
+                primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+            ), "min"),
+            ("min_primary_stretch", RcotLPProblemSpec(
+                objective="min_primary_stretch",
+                target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+                allow_recipes=True, allow_secondary_fd=True, nu=0.15, recipe_lambda=1.0,
+                primary_lambda_cap=None, secondary_lambda_cap=1.0,
+            ), "min"),
+            ("max_va", RcotLPProblemSpec(
+                objective="max_va",
+                target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+                allow_recipes=True, allow_secondary_fd=True, nu=0.15, recipe_lambda=1.0,
+                primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+            ), "max"),
+            ("min_product_fd", RcotLPProblemSpec(
+                objective="min_product_fd", objective_product_idx=2,
+                target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+                allow_recipes=True, allow_secondary_fd=True, nu=0.15, recipe_lambda=1.0,
+                primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+            ), "min"),
+            ("max_product_fd", RcotLPProblemSpec(
+                objective="max_product_fd", objective_product_idx=2,
+                target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+                allow_recipes=True, allow_secondary_fd=True, nu=0.15, recipe_lambda=1.0,
+                primary_lambda_cap=3.0, secondary_lambda_cap=1.0,
+            ), "max"),
+        ]
+        for name, sp, sense in specs:
+            sr_exact, _ = solve_rcot_lp(model, ctx_full, env, sp, enable_pricing=False, workers=2)
+            assert is_valid_primal_optimum(sr_exact.status), f"{name} (comove={comove}) full solve failed"
+            sr_lag, _ = solve_rcot_lp(
+                model, ctx_small, env, sp,
+                enable_pricing=True, max_pricing_rounds=0, lagrangian_dual_iters=6, workers=2,
+            )
+            sr_eta, _ = solve_rcot_lp(
+                model, ctx_small, env, sp,
+                enable_pricing=True, max_pricing_rounds=0, lagrangian_dual_iters=0, workers=2,
+            )
+            assert np.isfinite(sr_lag.dual_bound), f"{name} (comove={comove}) dual_bound not finite"
+            tol = 1.0e-5 * max(1.0, abs(sr_exact.objective_value))
+            if sense == "min":
+                assert sr_lag.dual_bound <= sr_exact.objective_value + tol, (
+                    f"{name} (comove={comove}): dual_bound {sr_lag.dual_bound} > exact {sr_exact.objective_value}"
+                )
+                assert sr_lag.dual_bound >= sr_eta.dual_bound - tol
+            else:
+                assert sr_lag.dual_bound >= sr_exact.objective_value - tol, (
+                    f"{name} (comove={comove}): dual_bound {sr_lag.dual_bound} < exact {sr_exact.objective_value}"
+                )
+                assert sr_lag.dual_bound <= sr_eta.dual_bound + tol
+            if name == "min_pressure":
+                # Under 10x slack H_rec, omitted-cell Lagrangian bound MUST be strictly tighter than eta*H_rec!
+                assert sr_lag.optimality_gap < sr_eta.optimality_gap
+
+
