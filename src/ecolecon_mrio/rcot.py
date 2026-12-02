@@ -1924,11 +1924,6 @@ def run_linprog_highs(
             )
         if not res.success and int(res.status) != 2:
             res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs-ds")
-        if not res.success and int(res.status) != 2:
-            res = linprog(
-                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
-                method="highs-ds", options={"presolve": False},
-            )
     else:
         res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs-ds")
         if not res.success and int(res.status) != 2:
@@ -3048,6 +3043,57 @@ def solve_rcot_lp(
         # Infeasible master -> Phase-I feasibility-restoration pricing with quantitative dual lower bound!
         if not res.success or res.x is None:
             is_infeas = int(res.status) == 2
+            # If HiGHS returned an ambiguous non-optimal status (e.g. Status 15: model_status is Unknown;
+            # primal_status is Infeasible at a razor-edge boundary), run an explicit Phase-I feasibility LP
+            # and promote to infeasible ONLY if weak duality certifies a strictly positive violation (D_P1 > 0).
+            if not is_infeas:
+                v_eq_rows = [r for tag, r0, r1, _ in eq_meta if tag != "x_act_def" for r in range(r0, r1)]
+                v_ub_rows = [
+                    r for tag, r0, r1, _ in ub_meta
+                    if tag in ("sign_guard", "va_nonneg", "x_lazy_nn") or tag.startswith("pr_ub_")
+                    for r in range(r0, r1)
+                ]
+                n_ve, n_vu = len(v_eq_rows), len(v_ub_rows)
+                n_va = 2 * n_ve + n_vu
+                if n_va > 0:
+                    v_eq_art = coo_matrix(
+                        (
+                            np.concatenate([np.ones(n_ve), -np.ones(n_ve)]),
+                            (np.concatenate([v_eq_rows, v_eq_rows]), np.arange(2 * n_ve, dtype=np.int64)),
+                        ),
+                        shape=(A_eq_mat.shape[0], n_va),
+                        dtype=np.float64,
+                    ).tocsr() if n_ve else csr_matrix((A_eq_mat.shape[0], n_va))
+                    v_ub_art = coo_matrix(
+                        (-np.ones(n_vu), (v_ub_rows, np.arange(2 * n_ve, n_va, dtype=np.int64))),
+                        shape=(A_ub_mat.shape[0], n_va),
+                        dtype=np.float64,
+                    ).tocsr() if n_vu else csr_matrix((A_ub_mat.shape[0], n_va))
+                    c_vp1 = np.concatenate([np.zeros(n_vars, dtype=np.float64), np.ones(n_va, dtype=np.float64)])
+                    bnds_vp1 = list(bounds) + [(0.0, None)] * n_va
+                    A_ub_vp1 = cast(csr_matrix, hstack([A_ub_mat, v_ub_art], format="csr"))
+                    A_eq_vp1 = cast(csr_matrix, hstack([A_eq_mat, v_eq_art], format="csr"))
+                    res_vp1 = run_linprog_highs(
+                        c=c_vp1, A_ub=A_ub_vp1, b_ub=b_ub_vec,
+                        A_eq=A_eq_vp1, b_eq=b_eq_vec, bounds=bnds_vp1, prefer_ipm=True,
+                    )
+                    if res_vp1.success and res_vp1.x is not None:
+                        vp1_val = float(res_vp1.fun)
+                        vp1_dual, _, vp1_dfeas = reconstruct_highs_dual_audit(
+                            c=c_vp1, A_eq=A_eq_vp1, b_eq=b_eq_vec,
+                            A_ub=A_ub_vp1, b_ub=b_ub_vec, bounds=bnds_vp1, res=res_vp1,
+                        )
+                        if (
+                            math.isfinite(vp1_val)
+                            and vp1_val > 1.0e-12
+                            and math.isfinite(vp1_dual)
+                            and vp1_dual > 0.0
+                            and math.isfinite(vp1_dfeas)
+                            and vp1_dfeas <= 1.0e-4
+                        ):
+                            is_infeas = True
+                            phase1_primal_obj = vp1_val
+                            phase1_dual_lb = vp1_dual
             if is_infeas and enable_pricing and use_rec and not phase1_attempted:
                 phase1_attempted = True
                 eq_slack_rows: list[int] = []
