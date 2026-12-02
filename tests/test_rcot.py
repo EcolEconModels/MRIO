@@ -1049,4 +1049,77 @@ def test_fixed_secondary_fd_zero_historical_minus_passes_validation() -> None:
     assert sr.reconstructed is not None and np.isinf(sr.reconstructed.lambda_secondary_realized)
 
 
+def test_phase1_verifier_promotes_ambiguous_infeasible_and_fails_closed_on_feasible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ambiguous HiGHS status (e.g. Status 15 -> status=4) promotes to infeasible ONLY if Phase-I dual proves D_P1 > 0."""
+    from scipy.optimize import OptimizeResult
+
+    import ecolecon_mrio.rcot as rcot_mod
+
+    model, env = _toy_mrio(seed=97)
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(model.x0.size)[:, all_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+
+    orig_run = rcot_mod.run_linprog_highs
+
+    def _inject_ambiguous_first_call() -> dict[str, int]:
+        state = {"calls": 0}
+
+        def _wrapped(*args, **kwargs):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                return OptimizeResult(
+                    success=False,
+                    status=4,
+                    message="HiGHS Status 15: model_status is Unknown; primal_status is Infeasible.",
+                    x=None, fun=None, eqlin=None, ineqlin=None, lower=None, upper=None,
+                    full_lower_marginals=None,
+                )
+            return orig_run(*args, **kwargs)
+
+        monkeypatch.setattr(rcot_mod, "run_linprog_highs", _wrapped)
+        return state
+
+    # (a) Genuinely infeasible LP (impossible pressure cap): Phase-I dual proves D_P1 > 0 -> infeasible_restricted!
+    state_inf = _inject_ambiguous_first_call()
+    spec_infeas = RcotLPProblemSpec(
+        objective="max_va",
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.10, recipe_lambda=1.0,
+        primary_lambda_cap=5.0, secondary_lambda_cap=1.0,
+        pressure_upper_bounds={0: -1.0e12},
+    )
+    sr_inf, _ = solve_rcot_lp(model, ctx, env, spec_infeas, enable_pricing=False, workers=1)
+    assert state_inf["calls"] >= 2
+    assert sr_inf.status == "infeasible_restricted"
+    assert sr_inf.phase1_primal_obj > 1.0e-12
+    assert sr_inf.phase1_dual_lower_bound > 0.0
+
+    # (b) Genuinely feasible LP returning ambiguous status=4: Phase-I finds vp1_val == 0 -> MUST fail closed as solver_failed!
+    state_feas = _inject_ambiguous_first_call()
+    spec_feas = RcotLPProblemSpec(
+        objective="max_va",
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.10, recipe_lambda=1.0,
+        primary_lambda_cap=5.0, secondary_lambda_cap=1.0,
+    )
+    sr_feas, _ = solve_rcot_lp(model, ctx, env, spec_feas, enable_pricing=False, workers=1)
+    assert state_feas["calls"] >= 2
+    assert sr_feas.status.startswith("solver_failed")
+    assert sr_feas.reconstructed is None
+
+
+
 
