@@ -28,11 +28,12 @@ data/external/
 data/interim/
 data/processed/
 data/wiod13_*/
-data/exiobase3_*/
+data/exiobase*/
 data/**/*.pkl
 data/**/*.zip
 data/**/*.7z
 
+data_exiobase_*/
 data_exiobase_v3.10.2/*
 
 # Allow only the audit-trail README in the EXIOBASE concordance source folder.

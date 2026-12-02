@@ -98,6 +98,7 @@ from .mrio_extension_sda import (
     compute_extension_intensity_state,
     compute_extension_sda_pair_result_from_extension_year_states,
     compute_extension_sda_pair_result_from_states,
+    exact_symmetric_multi_pressure_sda,
     load_mrio_extension_year_state,
 )
 from .runtime import (
@@ -156,11 +157,6 @@ from .panel_coverage import (
     read_coverage_manifest,
 )
 
-from .inverse_mechanism_frontier import (
-    InverseMechanismSolution,
-    InverseMrioMechanismProblem,
-)
-
 from .inverse_primitives import (
     RowBoundsInterval,
     RowSolveDiagnostics,
@@ -206,8 +202,6 @@ from .energy_balance_pxp import (
 )
 
 __all__ = [
-    "InverseMechanismSolution",
-    "InverseMrioMechanismProblem",
     "load_mrio",
     "load_mrio_iot_matrices",
     "load_exiobase3_iot_matrices_in_price_basis",
@@ -430,3 +424,74 @@ __all__.extend([
     "default_exiobase3_price_factor_storage_folder",
 ])
 # /ecolecon-exiobase-eur-price-factors
+
+# ecolecon-rcot-api
+from .rcot import (
+    DEFAULT_RCOT_TOLERANCES,
+    VALID_PRIMAL_OPTIMA,
+    PeerRecipeOption,
+    RcotActiveContext,
+    RcotEnvelope,
+    RcotLPProblemSpec,
+    RcotModelInputs,
+    RcotReconstructedState,
+    RcotSolveResult,
+    RcotValidationReport,
+    RcotValidationTolerances,
+    build_column_lift_operator,
+    build_rcot_active_context,
+    build_supplier_shares_and_fallback,
+    build_uniform_final_use_operator,
+    certify_productivity_collatz_wielandt,
+    compute_unbiased_screening_scores,
+    eligible_peer_recipes_for_column,
+    expand_rcot_active_context,
+    expand_rcot_active_peers,
+    flow_unit_scale,
+    is_valid_primal_optimum,
+    product_aggregation_matrix,
+    reconstruct_rcot_state,
+    replace_csc_columns_fast,
+    run_linprog_highs,
+    solve_adjoint_leontief_parallel,
+    solve_leontief_sparse,
+    solve_lexicographic_rcot_lp,
+    solve_rcot_lp,
+    validate_rcot_solution,
+)
+
+__all__.extend([
+    "DEFAULT_RCOT_TOLERANCES",
+    "VALID_PRIMAL_OPTIMA",
+    "PeerRecipeOption",
+    "RcotActiveContext",
+    "RcotEnvelope",
+    "RcotLPProblemSpec",
+    "RcotModelInputs",
+    "RcotReconstructedState",
+    "RcotSolveResult",
+    "RcotValidationReport",
+    "RcotValidationTolerances",
+    "build_column_lift_operator",
+    "build_rcot_active_context",
+    "build_supplier_shares_and_fallback",
+    "build_uniform_final_use_operator",
+    "certify_productivity_collatz_wielandt",
+    "compute_unbiased_screening_scores",
+    "eligible_peer_recipes_for_column",
+    "exact_symmetric_multi_pressure_sda",
+    "expand_rcot_active_context",
+    "expand_rcot_active_peers",
+    "flow_unit_scale",
+    "is_valid_primal_optimum",
+    "product_aggregation_matrix",
+    "reconstruct_rcot_state",
+    "replace_csc_columns_fast",
+    "run_linprog_highs",
+    "solve_adjoint_leontief_parallel",
+    "solve_leontief_sparse",
+    "solve_lexicographic_rcot_lp",
+    "solve_rcot_lp",
+    "validate_rcot_solution",
+])
+# /ecolecon-rcot-api

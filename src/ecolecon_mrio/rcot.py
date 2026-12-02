@@ -1,0 +1,3730 @@
+"""Rectangular Choice-of-Technology (RCOT) linear programming for sparse MRIOs.
+
+This module is agnostic to specific datasets (EXIOBASE, WIOD, EORA, Eurostat,
+synthetic), sector taxonomies, IAM scenarios, and plotting. It provides
+reusable, fail-closed mathematical primitives for static flow-balanced
+multi-regional input-output (MRIO) choice-of-technology optimization:
+
+1. Sparse Leontief solvers with separated linear-residual and Neumann-series
+   convergence flags, plus an exact Collatz-Wielandt productivity certificate
+   (``rho(A) < 1``) for non-negative technical matrices.
+2. Product aggregation ``product_aggregation_matrix``, active-cell uniform
+   final-use distribution operator ``D^fin``, fixed bilateral supplier-share
+   lifting ``U_j``, and hygiene-filtered observed peer-recipe libraries
+   (cost-share-conserving or unrescaled).
+3. L0-reduced Rectangular Choice-of-Technology (RCOT) + final-demand linear
+   programming with exact auxiliary output variables, inner lazy ``x_1 >= 0``
+   cutting planes, outer Phase-I infeasibility-certificate pricing, Phase-II
+   reduced-cost pricing with guaranteed final audit, exact 2-stage lexicographic
+   tie-breaking, and central fail-closed reconstructed-state validation.
+
+Exact symmetric multi-pressure structural decomposition (SDA) lives alongside
+extension SDA in ``ecolecon_mrio.mrio_extension_sda``.
+"""
+from __future__ import annotations
+
+import hashlib
+import math
+import resource
+import sys
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from time import perf_counter
+from typing import Any, cast
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import OptimizeResult, linprog
+from scipy.sparse import coo_matrix, csc_matrix, csr_matrix, eye, hstack, vstack
+from scipy.sparse.linalg import bicgstab, spsolve
+
+VALID_PRIMAL_OPTIMA: frozenset[str] = frozenset({
+    "full_library_certified",
+    "full_library_gap_certified",
+    "restricted_optimal",
+    "pricing_round_limit_reached",
+})
+
+
+def is_valid_primal_optimum(status: str) -> bool:
+    """Return True iff ``status`` denotes a primal-validated optimum."""
+    return str(status) in VALID_PRIMAL_OPTIMA
+
+
+def _peak_rss_mb() -> float:
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return float(ru) / (1024.0 * 1024.0) if sys.platform == "darwin" else float(ru) / 1024.0
+
+
+def product_aggregation_matrix(
+    index: pd.MultiIndex,
+    *,
+    sector_level: str | int = "sector",
+) -> tuple[csr_matrix, pd.Index]:
+    """Build sparse product-aggregation operator ``R in {0,1}^{P x N}`` from a region-sector index.
+
+    Preserves the first-seen product order in ``index`` so ``R @ x`` aggregates
+    regional flows to global product totals without dense temporaries.
+    """
+    if not isinstance(index, pd.MultiIndex):
+        raise TypeError("product_aggregation_matrix requires a pandas MultiIndex(region, sector)")
+    level = sector_level if (isinstance(sector_level, str) and sector_level in index.names) else (
+        1 if isinstance(sector_level, str) else int(sector_level)
+    )
+    sectors = index.get_level_values(level)
+    unique_products = pd.Index(dict.fromkeys(sectors.tolist()), name=sectors.name or "sector")
+    pos = {prod: idx for idx, prod in enumerate(unique_products.tolist())}
+    row_idx = np.fromiter((pos[s] for s in sectors.tolist()), dtype=np.int64, count=len(index))
+    col_idx = np.arange(len(index), dtype=np.int64)
+    R = csr_matrix(
+        (np.ones(len(index), dtype=np.float64), (row_idx, col_idx)),
+        shape=(len(unique_products), len(index)),
+    )
+    return R, unique_products
+
+
+# ============================================================================
+# Dataclasses: Tolerances, Peer Options, Active Context, Reconstruction, Audit
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class RcotValidationTolerances:
+    """Explicit abs + rel verification tolerances for fail-closed reconstructed audits."""
+
+    balance_abs: float = 1.0e-5
+    balance_rel: float = 1.0e-10
+    x1_min: float = 1.0e-6
+    inactive_x0_zero: float = 1.0e-6
+    y1_min: float = 1.0e-6
+    A1_min_entry: float = 1.0e-12
+    target_abs: float = 1.0e-3
+    target_rel: float = 1.0e-6
+    sign_guard_tol: float = 1.0e-3
+    envelope_abs: float = 1.0e-3
+    envelope_rel: float = 1.0e-6
+    recipe_abs: float = 1.0e-3
+    recipe_rel: float = 1.0e-6
+    pressure_abs: float = 1.0e-3
+    pressure_rel: float = 1.0e-6
+    va_abs_frac: float = 1.0e-6
+    obj_abs: float = 1.0e-3
+    obj_rel: float = 1.0e-5
+    pricing_dual_check_tol: float = 1.0e-6
+    pricing_rc_tol: float = 1.0e-6
+
+
+DEFAULT_RCOT_TOLERANCES = RcotValidationTolerances()
+
+
+@dataclass(frozen=True)
+class PeerRecipeOption:
+    """One deduplicated observed monetary peer recipe for consuming cell ``col_j``."""
+
+    col_j: int
+    act_pos: int
+    peer_col: int
+    source_label: str
+    b_col: np.ndarray                 # (P,)
+    db_col: np.ndarray                # (P,) = b_col - B0[:, col_j]
+    recipe_l1_dist: float             # ||db_col||_1
+    pressure_intensities: np.ndarray  # (n_pressures,) peer direct intensities
+
+
+@dataclass(frozen=True)
+class RcotModelInputs:
+    """Role-agnostic baseline MRIO state for RCOT + final-demand optimization."""
+
+    R: csr_matrix                     # (P, N) product aggregation matrix
+    A0: csr_matrix                    # (N, N) baseline technical coefficients
+    B0: np.ndarray                    # (P, N) source-aggregated recipes = R @ A0
+    x0: np.ndarray                    # (N,) baseline gross output
+    y0_bal: np.ndarray                # (N,) balanced final use = (I - A0) x0
+    F0_pos: np.ndarray                # (P,) sum_r max(y0_bal_{r,p}, 0) on active cells
+    D_fin: csr_matrix                 # (N, P) active-only uniform final-use distribution operator
+    pressure_intensities: np.ndarray  # (n_pressures, N) baseline direct intensities
+    pressure_names: tuple[str, ...]
+    baseline_pressure_totals: np.ndarray  # (n_pressures,)
+    frozen_zero_mask: np.ndarray      # (N,) bool cells constrained x_{1,i} = 0
+    excluded_recipe_prod_mask: np.ndarray  # (P,) bool products excluded from peer recipes
+    cell_labels: tuple[str, ...]      # (N,) printable region:product labels
+    W_pressures: np.ndarray           # (N, n_pressures) adjoint multipliers (I - A0^T)^{-1} P^T
+    W_frozen: np.ndarray              # (N, n_frozen) adjoint multipliers for frozen_zero_mask
+
+
+@dataclass(frozen=True)
+class RcotEnvelope:
+    """Historical or policy adjustment bounds on product final demand and cell recipes."""
+
+    F_plus: np.ndarray                # (P,) >= 0 max expansion
+    F_minus: np.ndarray               # (P,) >= 0 max contraction magnitude
+    H_F_primary: float                # aggregate L1 budget for primary_product_mask
+    H_F_secondary: float              # aggregate L1 budget for secondary_product_mask
+    H_rec_all: float                  # economy-wide recipe-turnover L1 budget
+    delta_hist: np.ndarray            # (N,) >= 0 cell-level max recipe L1 change
+
+
+@dataclass
+class RcotActiveContext:
+    """Mutable active-column operators supporting outer column-generation expansion."""
+
+    active_cols: np.ndarray           # (K,)
+    peer_mode: str                    # "cost_share_conserving" | "unrescaled"
+    comove_direct_intensities: bool
+    primary_product_mask: np.ndarray  # (P,) bool
+    W_act: np.ndarray                 # (N, K)
+    U_lift_mats: list[csr_matrix]
+    peers_by_act: list[tuple[PeerRecipeOption, ...]]
+    flat_peers: list[PeerRecipeOption]
+    M_act_xi: np.ndarray              # (K, M_peer)
+    M_press_xi: np.ndarray            # (n_pressures, M_peer)
+    M_frozen_xi: np.ndarray           # (n_frozen, M_peer)
+    M_act_p: np.ndarray               # (K, n_prim)
+    M_press_p: np.ndarray             # (n_pressures, n_prim)
+    M_frozen_p: np.ndarray            # (n_frozen, n_prim)
+    M_act_s: np.ndarray               # (K, n_sec)
+    M_press_s: np.ndarray             # (n_pressures, n_sec)
+    M_frozen_s: np.ndarray            # (n_frozen, n_sec)
+    rec_dists: np.ndarray             # (M_peer,)
+    peer_act_idx: np.ndarray          # (M_peer,)
+    S0_csc: csc_matrix
+    fallback_shares: tuple[tuple[np.ndarray, np.ndarray], ...]
+    min_peer_output: float
+    min_peer_global_share: float
+    min_nonzero_inputs: int
+    max_peers: int
+    _proj_cache: dict[tuple[Any, ...], tuple[np.ndarray | None, np.ndarray, np.ndarray]] = field(
+        default_factory=dict, repr=False,
+    )
+    _peer_cache: dict[int, tuple[PeerRecipeOption, ...]] = field(
+        default_factory=dict, repr=False,
+    )
+    _peer_mat_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = field(
+        default_factory=dict, repr=False,
+    )
+
+
+@dataclass(frozen=True)
+class RcotLPProblemSpec:
+    """Explicit constraint specification for one generic RCOT LP solve."""
+
+    objective: str                    # "min_primary_stretch" | "min_pressure" | "max_va" | "min_product_fd" | "max_product_fd"
+    target_matrix: csr_matrix         # (n_targets, N) linear equality matrix C dx = target_rhs
+    target_rhs: np.ndarray            # (n_targets,)
+    W_targets: np.ndarray             # (N, n_targets) = (I - A0^T)^{-1} C^T
+    objective_pressure_idx: int = 0
+    objective_product_idx: int = 0
+    secondary_pressure_idx: int | None = None
+    augmecon_eps: float = 0.0
+    allow_recipes: bool = True
+    allow_secondary_fd: bool = True
+    nu: float = 0.10
+    recipe_lambda: float = 1.0
+    primary_lambda_cap: float | None = 5.0
+    secondary_lambda_cap: float = 1.0
+    protected_floor_mask: np.ndarray | None = None    # (P,) bool: dF_p >= 0 on ALL masked products
+    expansion_cap_mask: np.ndarray | None = None      # (P,) bool: dF_p <= 0 on ALL masked products
+    primary_fd_sign_mask: np.ndarray | None = None    # (n_prim,) +1 / -1 / 0
+    sign_guard_matrix: csr_matrix | None = None       # (n_g, N) enforcing sign_guard_matrix @ dx >= 0
+    W_sign_guards: np.ndarray | None = None           # (N, n_g) = (I - A0^T)^{-1} G^T
+    pressure_upper_bounds: Mapping[int, float] | None = None
+    pressure_equalities: Mapping[int, float] | None = None
+    va_noncontracting: bool = False
+    allow_inactive_activation: bool = False
+    fixed_secondary_fd: np.ndarray | None = None      # (n_sec,) fixed monetary dF_secondary vector
+
+
+@dataclass(frozen=True)
+class RcotReconstructedState:
+    """Exact full-dimension N-cell forward reconstruction with separated certificates."""
+
+    A1: csr_matrix
+    B1: np.ndarray
+    x1: np.ndarray
+    y1: np.ndarray
+    dx: np.ndarray
+    dF_all: np.ndarray
+    pressure_intensities_1: np.ndarray   # (n_pressures, N)
+    delta_pressures: np.ndarray          # (n_pressures,)
+    va_change_frac: float
+    lambda_rec_realized: float
+    lambda_primary_realized: float
+    lambda_primary_cell_max: float
+    lambda_primary_agg_ratio: float
+    binding_primary_product_idx: int
+    lambda_secondary_realized: float
+    max_balance_error: float
+    min_x1_all: float
+    min_y1_nonneg_y0: float
+    max_y1_neg_worsening: float
+    min_A1_entry: float
+    max_A1_modified_colsum: float
+    linear_solve_converged: bool
+    neumann_series_converged: bool
+    productivity_certified: bool
+    collatz_wielandt_bound: float
+    max_target_error: float
+    max_abs_frozen_x1: float
+    max_abs_inactive_x0_x1: float
+    max_fd_agg_error: float = 0.0
+    max_recipe_balance_error: float = 0.0
+    max_supplier_lift_error: float = 0.0
+
+
+@dataclass(frozen=True)
+class RcotValidationReport:
+    """Fail-closed per-solution check across all reconstructed constraints."""
+
+    passed: bool
+    checks: Mapping[str, bool]
+    failed_checks: tuple[str, ...]
+    target_error_max: float
+    target_tol_max: float
+    objective_reconstructed: float
+    objective_lp: float
+    objective_gap: float
+    raw_lp_min_var: float = 0.0
+    raw_lp_max_eq_err: float = 0.0
+    raw_lp_max_ub_viol: float = 0.0
+
+
+@dataclass(frozen=True)
+class RcotSolveResult:
+    """Complete result of one generic RCOT LP solve."""
+
+    status: str
+    objective_value: float
+    xi_opt: np.ndarray
+    dF_primary: np.ndarray
+    dF_secondary: np.ndarray
+    primary_stretch_opt: float
+    reconstructed: RcotReconstructedState | None
+    validation: RcotValidationReport | None
+    lazy_cut_rounds: int
+    lazy_cuts_added: int
+    pricing_checked: bool
+    pricing_certified: bool
+    pricing_dual_check_err: float
+    pricing_min_reduced_cost: float
+    pricing_neg_rc_count: int
+    pricing_rounds: int
+    pricing_added_cols: int
+    active_cols_final: int
+    active_nonbaseline_options: int
+    solve_seconds: float
+    peak_rss_mb: float
+    dual_summary: Mapping[str, object] | None = None
+    primal_bound: float = math.nan
+    dual_bound: float = math.nan
+    optimality_gap: float = math.nan
+    restricted_dual_obj: float = math.nan
+    primal_dual_gap: float = math.nan
+    dual_feasibility_err: float = math.nan
+    pricing_eta_max: float = math.nan
+    phase1_primal_obj: float = math.nan
+    phase1_dual_lower_bound: float = math.nan
+    primary_status: str | None = None
+    secondary_status: str | None = None
+    primary_objective_value: float = math.nan
+    secondary_objective_value: float = math.nan
+    primary_lock_tol: float = math.nan
+    primary_lock_verified: bool | None = None
+    primary_dual_bound: float = math.nan
+    secondary_dual_bound: float = math.nan
+
+
+# ============================================================================
+# Sparse Leontief, Collatz-Wielandt Productivity Certificate & Parallel Adjoints
+# ============================================================================
+
+
+def solve_leontief_sparse(
+    A: csr_matrix,
+    rhs: np.ndarray,
+    *,
+    transpose: bool = False,
+    tol: float = 1.0e-10,
+    max_neumann_iters: int = 250,
+) -> tuple[np.ndarray, bool, bool]:
+    """Solve ``(I - A) x = rhs`` (or transposed) sparsely.
+
+    Returns ``(solution, linear_solve_converged, neumann_series_converged)``.
+    ``neumann_series_converged`` is True ONLY when the Neumann power series itself
+    converged within ``tol``; it is NEVER set to True by a linear-solver fallback.
+    """
+    n = cast(tuple[int, int], A.shape)[0]
+    arr = np.asarray(rhs, dtype=np.float64)
+    is_1d = arr.ndim == 1
+    b = arr.reshape(n, 1) if is_1d else arr
+    M = A.T.tocsr() if transpose else A.tocsr()
+
+    x = b.copy()
+    term = b.copy()
+    scale = np.maximum(1.0, np.max(np.abs(b), axis=0))
+    neumann_ok = False
+    for _ in range(max_neumann_iters):
+        term = M @ term
+        if not np.all(np.isfinite(term)):
+            break
+        x += term
+        rel_step = float(np.max(np.max(np.abs(term), axis=0) / scale))
+        if rel_step > 1.0e12:
+            break
+        if rel_step < tol * 0.1:
+            neumann_ok = True
+            break
+
+    res = x - M @ x - b
+    rel_err = np.max(np.abs(res), axis=0) / np.maximum(scale, np.max(np.abs(x), axis=0))
+    linear_ok = bool(np.all(np.isfinite(x)) and float(np.max(rel_err)) <= tol)
+    neumann_ok = bool(neumann_ok and linear_ok)
+
+    if not linear_ok:
+        I_minus = (eye(n, format="csc") - M.tocsc()).tocsc()
+        if b.shape[1] == 1:
+            x0_init = np.zeros(n, dtype=np.float64) if not np.all(np.isfinite(x[:, 0])) else x[:, 0]
+            sol_1d, info = bicgstab(I_minus, b[:, 0], x0=x0_init, rtol=tol * 0.1, atol=0.0, maxiter=500)
+            if info == 0 and np.all(np.isfinite(sol_1d)):
+                x[:, 0] = sol_1d
+            else:
+                x[:, 0] = np.asarray(spsolve(I_minus, b[:, 0]), dtype=np.float64)
+        else:
+            for c_i in range(b.shape[1]):
+                if not np.isfinite(rel_err[c_i]) or rel_err[c_i] > tol:
+                    x0_c = np.zeros(n, dtype=np.float64) if not np.all(np.isfinite(x[:, c_i])) else x[:, c_i]
+                    sol_c, info = bicgstab(I_minus, b[:, c_i], x0=x0_c, rtol=tol * 0.1, atol=0.0, maxiter=500)
+                    x[:, c_i] = (
+                        sol_c if (info == 0 and np.all(np.isfinite(sol_c)))
+                        else np.asarray(spsolve(I_minus, b[:, c_i]), dtype=np.float64)
+                    )
+        res2 = x - M @ x - b
+        rel_err2 = np.max(np.abs(res2), axis=0) / np.maximum(scale, np.max(np.abs(x), axis=0))
+        linear_ok = bool(np.all(np.isfinite(x)) and float(np.max(rel_err2)) <= tol)
+
+    return (x.reshape(-1) if is_1d else x), linear_ok, neumann_ok
+
+
+def replace_csc_columns_fast(
+    A0_csc: csc_matrix,
+    col_updates: Mapping[int, np.ndarray],
+) -> tuple[csc_matrix, csr_matrix]:
+    """Replace selected columns of a CSC matrix in one contiguous-slice pass.
+
+    Avoids the O(K * nnz) row-shift penalty of ``tolil()`` column assignment on
+    large semi-dense MRIOs while producing a bit-for-bit identical matrix.
+    Returns ``(A1_csc, A1_csr)`` with explicit zeros eliminated.
+    """
+    if not col_updates:
+        A_csc = A0_csc.copy()
+        A_csr = A_csc.tocsr()
+        A_csr.eliminate_zeros()
+        return A_csc, A_csr
+
+    n_rows, n_cols = cast(tuple[int, int], A0_csc.shape)
+    mod_sorted = sorted(int(c) for c in col_updates)
+    data_parts: list[np.ndarray] = []
+    idx_parts: list[np.ndarray] = []
+    indptr_out = np.zeros(n_cols + 1, dtype=np.int64)
+    idx_dtype = A0_csc.indices.dtype
+    prev = 0
+    nnz_cur = 0
+    for cj in mod_sorted:
+        if cj > prev:
+            p0, p1 = int(A0_csc.indptr[prev]), int(A0_csc.indptr[cj])
+            data_parts.append(A0_csc.data[p0:p1])
+            idx_parts.append(A0_csc.indices[p0:p1])
+            indptr_out[prev + 1 : cj + 1] = (A0_csc.indptr[prev + 1 : cj + 1] - p0) + nnz_cur
+            nnz_cur += p1 - p0
+        col_v = np.asarray(col_updates[cj], dtype=np.float64).reshape(-1)
+        nz = np.flatnonzero(col_v)
+        data_parts.append(col_v[nz])
+        idx_parts.append(nz.astype(idx_dtype, copy=False))
+        nnz_cur += int(nz.size)
+        indptr_out[cj + 1] = nnz_cur
+        prev = cj + 1
+    if prev < n_cols:
+        p0, p1 = int(A0_csc.indptr[prev]), int(A0_csc.indptr[n_cols])
+        data_parts.append(A0_csc.data[p0:p1])
+        idx_parts.append(A0_csc.indices[p0:p1])
+        indptr_out[prev + 1 : n_cols + 1] = (A0_csc.indptr[prev + 1 : n_cols + 1] - p0) + nnz_cur
+        nnz_cur += p1 - p0
+
+    data_all = np.concatenate(data_parts) if data_parts else np.zeros(0, dtype=np.float64)
+    idx_all = np.concatenate(idx_parts) if idx_parts else np.zeros(0, dtype=idx_dtype)
+    A1_csc = csc_matrix((data_all, idx_all, indptr_out), shape=(n_rows, n_cols))
+    A1_csr = A1_csc.tocsr()
+    A1_csr.eliminate_zeros()
+    return A1_csc, A1_csr
+
+
+def certify_productivity_collatz_wielandt(
+    A: csr_matrix,
+    *,
+    tol: float = 1.0e-7,
+    z_precomputed: np.ndarray | None = None,
+) -> tuple[bool, float]:
+    """Certify productivity ``rho(A) < 1`` for non-negative ``A`` via Collatz-Wielandt.
+
+    Solves ``(I - A) z = 1`` (or validates a caller-supplied ``z_precomputed``).
+    If ``A >= -1e-12``, ``min(z) > 0``, residual
+    ``||(I - A) z - 1||_inf <= tol * max(1, ||z||_inf)``, and
+    ``rho_cw = max_i ((A z)_i / z_i) < 1``, then ``rho(A) <= rho_cw < 1`` is
+    mathematically certified.
+    """
+    n = cast(tuple[int, int], A.shape)[0]
+    if A.nnz > 0 and float(A.data.min()) < -1.0e-12:
+        return False, math.inf
+    ones = np.ones(n, dtype=np.float64)
+    if z_precomputed is not None:
+        z = np.asarray(z_precomputed, dtype=np.float64).reshape(-1)
+        lin_ok = z.size == n and bool(np.all(np.isfinite(z)))
+    else:
+        z, lin_ok, _ = solve_leontief_sparse(A, ones, transpose=False, tol=1.0e-10)
+    if not lin_ok or not np.all(np.isfinite(z)):
+        return False, math.inf
+    if float(np.min(z)) <= 1.0e-12:
+        return False, math.inf
+    Az = np.asarray(A.dot(z), dtype=np.float64).reshape(-1)
+    res = float(np.max(np.abs((z - Az) - ones), initial=0.0))
+    if res > tol * max(1.0, float(np.max(np.abs(z), initial=1.0))):
+        return False, math.inf
+    rho_cw = float(np.max(Az / z, initial=0.0))
+    certified = bool(math.isfinite(rho_cw) and rho_cw < 1.0 - 1.0e-12)
+    return certified, rho_cw
+
+
+def solve_adjoint_leontief_parallel(
+    A0: csr_matrix,
+    E: np.ndarray,
+    *,
+    workers: int = 8,
+    tol: float = 1.0e-10,
+    max_neumann_iters: int = 250,
+) -> np.ndarray:
+    """Solve ``(I - A_0^T) W = E`` across column chunks using GIL-releasing CSR matmuls."""
+    E_arr = np.asarray(E, dtype=np.float64)
+    is_1d = E_arr.ndim == 1
+    E_mat = E_arr.reshape(-1, 1) if is_1d else E_arr
+    n, m = E_mat.shape
+    if m == 0:
+        return np.zeros((n, 0), dtype=np.float64)
+
+    A0_T = A0.T.tocsr()
+    n_workers = max(1, min(int(workers), m))
+    col_chunks = [c for c in np.array_split(np.arange(m, dtype=np.int64), n_workers) if c.size > 0]
+
+    def _solve_chunk(cols: np.ndarray) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        rhs_c = E_mat[:, cols]
+        W_c = rhs_c.copy()
+        term = rhs_c.copy()
+        rhs_scale = np.maximum(1.0, np.max(np.abs(rhs_c), axis=0))
+        conv = False
+        for _ in range(max_neumann_iters):
+            term = A0_T @ term
+            W_c += term
+            if float(np.max(np.max(np.abs(term), axis=0) / rhs_scale)) < tol * 0.1:
+                conv = True
+                break
+        res = W_c - A0_T @ W_c - rhs_c
+        col_err = np.max(np.abs(res), axis=0) / np.maximum(rhs_scale, np.max(np.abs(W_c), axis=0))
+        bad = np.flatnonzero(col_err > tol).tolist() if (not conv or bool(np.any(col_err > tol))) else []
+        return cols, W_c, bad
+
+    W_out = np.zeros((n, m), dtype=np.float64)
+    fallback_cols: list[int] = []
+    if len(col_chunks) == 1:
+        cols, W_c, bad = _solve_chunk(col_chunks[0])
+        W_out[:, cols] = W_c
+        fallback_cols.extend(int(cols[i]) for i in bad)
+    else:
+        with ThreadPoolExecutor(max_workers=len(col_chunks)) as ex:
+            for cols, W_c, bad in ex.map(_solve_chunk, col_chunks):
+                W_out[:, cols] = W_c
+                fallback_cols.extend(int(cols[i]) for i in bad)
+
+    if fallback_cols:
+        fb = np.asarray(fallback_cols, dtype=np.int64)
+        W_fb, _, _ = solve_leontief_sparse(A0, E_mat[:, fb], transpose=True, tol=tol)
+        W_out[:, fb] = W_fb
+
+    return W_out.reshape(-1) if is_1d else W_out
+
+
+# ============================================================================
+# Operators: Active-Only D^fin, Supplier Shares S_0, Lift U_j, Peer Library
+# ============================================================================
+
+
+def build_uniform_final_use_operator(
+    y0_bal: np.ndarray,
+    sigma_r: np.ndarray,
+    R: csr_matrix,
+    x0: np.ndarray | None = None,
+) -> tuple[csr_matrix, np.ndarray]:
+    """Build active-cell uniform final-use distribution operator ``D^fin in R_+^{N x P}``.
+
+    Weights are strictly zero on baseline-inactive cells (``x0 <= 1e-12``) so
+    completely inactive products receive an explicit zero column and cannot
+    activate undefined-intensity (``0/0``) cells.
+    """
+    n = y0_bal.size
+    p = cast(tuple[int, int], R.shape)[0]
+    row_prod = R.tocsc().indices
+    active_mask = (np.asarray(x0, dtype=np.float64) > 1.0e-12) if x0 is not None else np.ones(n, dtype=bool)
+    y_pos = np.where(active_mask, np.maximum(y0_bal, 0.0), 0.0)
+    F0_pos = np.asarray(R.dot(y_pos), dtype=np.float64).reshape(-1)
+
+    rr: list[np.ndarray] = []
+    cc: list[np.ndarray] = []
+    vv: list[np.ndarray] = []
+    for pid in range(p):
+        r_rows = np.flatnonzero(row_prod == pid)
+        if F0_pos[pid] > 0.0:
+            w = y_pos[r_rows] / F0_pos[pid]
+        else:
+            sig = np.where(active_mask[r_rows], np.maximum(sigma_r[r_rows], 0.0), 0.0)
+            s_tot = float(sig.sum())
+            w = (sig / s_tot) if s_tot > 0.0 else np.zeros(r_rows.size, dtype=np.float64)
+        nz = w > 0.0
+        if np.any(nz):
+            rr.append(r_rows[nz])
+            cc.append(np.full(int(nz.sum()), pid, dtype=np.int64))
+            vv.append(w[nz])
+
+    if rr:
+        D_fin = coo_matrix(
+            (np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))),
+            shape=(n, p),
+            dtype=np.float64,
+        ).tocsr()
+    else:
+        D_fin = csr_matrix((n, p), dtype=np.float64)
+    return D_fin, F0_pos
+
+
+def build_supplier_shares_and_fallback(
+    A0: csr_matrix,
+    B0: np.ndarray,
+    R: csr_matrix,
+    x0: np.ndarray,
+) -> tuple[csc_matrix, tuple[tuple[np.ndarray, np.ndarray], ...]]:
+    """Build exact baseline supplier geography ``S_0`` and zero-safe sales fallback."""
+    n = x0.size
+    p = cast(tuple[int, int], R.shape)[0]
+    row_prod = R.tocsc().indices
+    A0_csc = A0.tocsc()
+
+    s_data = np.empty_like(A0_csc.data)
+    for j in range(n):
+        lp, rp = int(A0_csc.indptr[j]), int(A0_csc.indptr[j + 1])
+        if lp == rp:
+            continue
+        rows_j = A0_csc.indices[lp:rp]
+        vals_j = A0_csc.data[lp:rp]
+        den = B0[row_prod[rows_j], j]
+        s_data[lp:rp] = np.where(den > 0.0, vals_j / np.where(den > 0.0, den, 1.0), 0.0)
+    S0_csc = csc_matrix((s_data, A0_csc.indices.copy(), A0_csc.indptr.copy()), shape=A0_csc.shape)
+
+    z_row_sales = np.asarray(A0.dot(x0), dtype=np.float64).reshape(-1)
+    fallback: list[tuple[np.ndarray, np.ndarray]] = []
+    for pid in range(p):
+        rows_p = np.flatnonzero(row_prod == pid)
+        wt = np.where(x0[rows_p] > 1.0e-12, np.maximum(z_row_sales[rows_p], 0.0), 0.0)
+        tot = float(wt.sum())
+        if tot <= 0.0:
+            wt = np.maximum(x0[rows_p], 0.0)
+            tot = float(wt.sum())
+        if tot > 0.0:
+            nz = wt > 0.0
+            fallback.append((rows_p[nz], wt[nz] / tot))
+        else:
+            fallback.append((np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)))
+    return S0_csc, tuple(fallback)
+
+
+def build_column_lift_operator(
+    col_j: int,
+    S0_csc: csc_matrix,
+    fallback_shares: Sequence[tuple[np.ndarray, np.ndarray]],
+    row_prod: np.ndarray,
+    n: int,
+    p: int,
+) -> csr_matrix:
+    """Build sparse fixed-sourcing lifting matrix ``U_j in R_+^{N x P}`` for cell ``col_j``."""
+    lp, rp = int(S0_csc.indptr[col_j]), int(S0_csc.indptr[col_j + 1])
+    s_rows = S0_csc.indices[lp:rp]
+    s_vals = S0_csc.data[lp:rp]
+    s_prods = row_prod[s_rows]
+
+    rr: list[np.ndarray] = []
+    cc: list[np.ndarray] = []
+    vv: list[np.ndarray] = []
+    present = np.zeros(p, dtype=bool)
+    if s_rows.size:
+        rr.append(s_rows)
+        cc.append(s_prods)
+        vv.append(s_vals)
+        present[s_prods] = True
+    for mp in np.flatnonzero(~present).tolist():
+        fb_r, fb_w = fallback_shares[int(mp)]
+        if fb_r.size:
+            rr.append(fb_r)
+            cc.append(np.full(fb_r.size, int(mp), dtype=np.int64))
+            vv.append(fb_w)
+    if not rr:
+        return csr_matrix((n, p), dtype=np.float64)
+    U_j = coo_matrix(
+        (np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))),
+        shape=(n, p),
+        dtype=np.float64,
+    ).tocsr()
+    U_j.sum_duplicates()
+    return U_j
+
+
+def eligible_peer_recipes_for_column(
+    col_j: int,
+    *,
+    candidate_peer_cols: np.ndarray,
+    B0: np.ndarray,
+    chi_all: np.ndarray,
+    x0: np.ndarray,
+    x0_prod_total: float,
+    cell_labels: Sequence[str],
+    pressure_intensities: np.ndarray,
+    peer_mode: str = "cost_share_conserving",
+    min_peer_output: float = 100.0,
+    min_peer_global_share: float = 0.005,
+    min_chi: float = 0.05,
+    max_chi: float = 0.995,
+    min_nonzero_inputs: int = 5,
+    dedup_l1_tol: float = 1.0e-3,
+    max_peers: int = 0,
+    comove_direct_intensities: bool = False,
+    act_pos: int = 0,
+) -> list[PeerRecipeOption]:
+    """Construct hygiene-filtered, deduplicated observed monetary peer recipes for ``col_j``."""
+    chi_j = float(chi_all[col_j])
+    if x0[col_j] <= 0.0 or chi_j < min_chi or chi_j > max_chi:
+        return []
+    b0_j = B0[:, col_j]
+    min_out = max(float(min_peer_output), float(min_peer_global_share) * float(x0_prod_total))
+
+    accepted_b: list[np.ndarray] = [b0_j]
+    options: list[PeerRecipeOption] = []
+    for peer_j in candidate_peer_cols.tolist():
+        if peer_j == col_j or float(x0[peer_j]) < min_out:
+            continue
+        chi_p = float(chi_all[peer_j])
+        if chi_p < min_chi or chi_p > max_chi:
+            continue
+        b_p = B0[:, peer_j]
+        if int(np.count_nonzero(b_p > 1.0e-12)) < min_nonzero_inputs:
+            continue
+
+        if peer_mode == "cost_share_conserving":
+            b_tilde = b_p * (chi_j / chi_p)
+        elif peer_mode in ("unrescaled", "unrescaled_20pct"):
+            if abs(chi_p - chi_j) > 0.20 * chi_j:
+                continue
+            b_tilde = b_p.copy()
+        else:
+            raise ValueError(f"Unknown peer_mode: {peer_mode!r}")
+
+        if float(b_tilde.sum()) >= 1.0 - 1.0e-4 or float(b_tilde.min()) < -1.0e-12:
+            continue
+        b_tilde = np.maximum(b_tilde, 0.0)
+        db = b_tilde - b0_j
+        l1_dist = float(np.sum(np.abs(db)))
+        if l1_dist <= dedup_l1_tol:
+            continue
+        if any(float(np.sum(np.abs(b_tilde - prev))) <= dedup_l1_tol for prev in accepted_b):
+            continue
+
+        accepted_b.append(b_tilde)
+        src_p = peer_j if comove_direct_intensities else col_j
+        options.append(PeerRecipeOption(
+            col_j=int(col_j),
+            act_pos=int(act_pos),
+            peer_col=int(peer_j),
+            source_label=str(cell_labels[peer_j]),
+            b_col=b_tilde,
+            db_col=db,
+            recipe_l1_dist=l1_dist,
+            pressure_intensities=np.asarray(pressure_intensities[:, src_p], dtype=np.float64).copy(),
+        ))
+
+    if max_peers > 0 and len(options) > max_peers:
+        options.sort(key=lambda o: float(x0[o.peer_col]), reverse=True)
+        options = options[:max_peers]
+    return options
+
+
+def compute_unbiased_screening_scores(
+    *,
+    A0: csr_matrix,
+    B0: np.ndarray,
+    R: csr_matrix,
+    x0: np.ndarray,
+    excluded_prod_mask: np.ndarray,
+    hist_scores_raw: np.ndarray,
+    W_scr: np.ndarray,
+    min_peer_output: float = 100.0,
+    min_peer_global_share: float = 0.005,
+    min_nonzero_inputs: int = 5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rank all ``N`` columns across target & pressure adjoints without single-objective bias."""
+    n = x0.size
+    p = cast(tuple[int, int], R.shape)[0]
+    row_prod = R.tocsc().indices
+    chi_all = np.sum(B0, axis=0)
+    x0_prod = np.asarray(R.dot(x0), dtype=np.float64).reshape(-1)
+    S0_csc, fallback = build_supplier_shares_and_fallback(A0, B0, R, x0)
+
+    m_scr = W_scr.shape[1]
+    fb_W = np.zeros((p, m_scr), dtype=np.float64)
+    for mp, (fb_r, fb_w) in enumerate(fallback):
+        if fb_r.size:
+            fb_W[mp, :] = fb_w @ W_scr[fb_r, :]
+
+    cols_by_prod = [np.flatnonzero(row_prod == pid) for pid in range(p)]
+    peer_raw = np.zeros(n, dtype=np.float64)
+    for pid in range(p):
+        if excluded_prod_mask[pid] or x0_prod[pid] <= 0.0:
+            continue
+        pcols = cols_by_prod[pid]
+        min_out = max(float(min_peer_output), float(min_peer_global_share) * float(x0_prod[pid]))
+        valid_peers = [
+            int(j) for j in pcols.tolist()
+            if x0[j] >= min_out
+            and 0.05 <= chi_all[j] <= 0.995
+            and int(np.count_nonzero(B0[:, j] > 1.0e-12)) >= min_nonzero_inputs
+        ]
+        if len(valid_peers) < 2:
+            continue
+        B_peers = B0[:, valid_peers] / chi_all[valid_peers][None, :]
+        for j in pcols.tolist():
+            if x0[j] <= 1.0e-12 or chi_all[j] < 0.05 or chi_all[j] > 0.995:
+                continue
+            UW = fb_W.copy()
+            lp, rp = int(S0_csc.indptr[j]), int(S0_csc.indptr[j + 1])
+            if rp > lp:
+                s_rows = S0_csc.indices[lp:rp]
+                s_vals = S0_csc.data[lp:rp]
+                s_prods = row_prod[s_rows]
+                UW[np.unique(s_prods), :] = 0.0
+                np.add.at(UW, s_prods, s_vals[:, None] * W_scr[s_rows, :])
+            dB = B_peers * chi_all[j] - B0[:, j : j + 1]
+            impacts = np.abs(UW.T @ dB) * float(x0[j])
+            peer_raw[j] = float(np.max(impacts, initial=0.0))
+
+    h_pos = np.where(excluded_prod_mask[row_prod], 0.0, np.maximum(hist_scores_raw, 0.0))
+    h_norm = h_pos / max(1.0e-12, float(np.max(h_pos, initial=0.0)))
+    p_norm = peer_raw / max(1.0e-12, float(np.max(peer_raw, initial=0.0)))
+    combined = 0.5 * (h_norm + p_norm)
+    return h_norm, p_norm, combined
+
+
+# ============================================================================
+# Active-Column Context Construction & Dynamic Column-Generation Expansion
+# ============================================================================
+
+
+def build_rcot_active_context(
+    model: RcotModelInputs,
+    *,
+    active_cols: np.ndarray,
+    W_act: np.ndarray,
+    primary_product_mask: np.ndarray,
+    peer_mode: str = "cost_share_conserving",
+    comove_direct_intensities: bool = False,
+    min_peer_output: float = 100.0,
+    min_peer_global_share: float = 0.005,
+    min_nonzero_inputs: int = 5,
+    max_peers: int = 0,
+    initial_peers_per_col: int = 0,
+    explicit_peer_pairs: Sequence[tuple[int, int]] | None = None,
+) -> RcotActiveContext:
+    """Assemble exact L0-reduced active-column operators for ``active_cols``.
+
+    When ``explicit_peer_pairs`` is provided, ONLY those ``(col_j, peer_col)``
+    eligible peer options are included in the active LP (supporting exact
+    deterministic reconstruction of a frozen peer-level column-generation
+    library).  Otherwise, when ``initial_peers_per_col > 0``, at most that many
+    largest-output peers per active cell are seeded into the initial master LP
+    while the full eligible peer list is retained in ``_peer_cache`` for pricing.
+    """
+    n = model.x0.size
+    p = cast(tuple[int, int], model.R.shape)[0]
+    row_prod = model.R.tocsc().indices
+    chi_all = np.sum(model.B0, axis=0)
+    x0_prod = np.asarray(model.R.dot(model.x0), dtype=np.float64).reshape(-1)
+    S0_csc, fallback = build_supplier_shares_and_fallback(model.A0, model.B0, model.R, model.x0)
+
+    act_cols = np.asarray(active_cols, dtype=np.int64)
+    k = act_cols.size
+    W_act_c = np.asarray(W_act, dtype=np.float64).copy()
+    cols_by_prod = [np.flatnonzero(row_prod == pid) for pid in range(p)]
+
+    explicit_by_col: dict[int, set[int]] | None = None
+    if explicit_peer_pairs is not None:
+        explicit_by_col = {}
+        for cj_p, pc_p in explicit_peer_pairs:
+            explicit_by_col.setdefault(int(cj_p), set()).add(int(pc_p))
+
+    U_mats: list[csr_matrix] = []
+    peers_by_act: list[tuple[PeerRecipeOption, ...]] = []
+    flat_peers: list[PeerRecipeOption] = []
+    peer_cache: dict[int, tuple[PeerRecipeOption, ...]] = {}
+    for a_pos, col_j in enumerate(act_cols.tolist()):
+        pid = int(row_prod[col_j])
+        U_mats.append(build_column_lift_operator(col_j, S0_csc, fallback, row_prod, n, p))
+        if model.excluded_recipe_prod_mask[pid]:
+            full_opts: list[PeerRecipeOption] = []
+        else:
+            full_opts = eligible_peer_recipes_for_column(
+                col_j, candidate_peer_cols=cols_by_prod[pid],
+                B0=model.B0, chi_all=chi_all, x0=model.x0, x0_prod_total=float(x0_prod[pid]),
+                cell_labels=model.cell_labels, pressure_intensities=model.pressure_intensities,
+                peer_mode=peer_mode, min_peer_output=min_peer_output,
+                min_peer_global_share=min_peer_global_share,
+                min_nonzero_inputs=min_nonzero_inputs, max_peers=max_peers,
+                comove_direct_intensities=comove_direct_intensities, act_pos=a_pos,
+            )
+        peer_cache[int(col_j)] = tuple(full_opts)
+        if explicit_by_col is not None:
+            allowed_p = explicit_by_col.get(int(col_j), set())
+            opts = [o for o in full_opts if o.peer_col in allowed_p]
+        elif initial_peers_per_col > 0 and len(full_opts) > initial_peers_per_col:
+            opts = sorted(full_opts, key=lambda o: float(model.x0[o.peer_col]), reverse=True)[:initial_peers_per_col]
+        else:
+            opts = full_opts
+        peers_by_act.append(tuple(opts))
+        flat_peers.extend(opts)
+
+    m_peer = len(flat_peers)
+    n_pr = model.pressure_intensities.shape[0]
+    n_fr = model.W_frozen.shape[1]
+
+    M_act_xi = np.zeros((k, m_peer), dtype=np.float64)
+    M_press_xi = np.zeros((n_pr, m_peer), dtype=np.float64)
+    M_frozen_xi = np.zeros((n_fr, m_peer), dtype=np.float64)
+
+    W_act_T = W_act_c.T
+    W_pr_T = model.W_pressures.T
+    W_fr_T = model.W_frozen.T
+
+    cursor = 0
+    for a_pos, opts_t in enumerate(peers_by_act):
+        if not opts_t:
+            continue
+        cnt = len(opts_t)
+        dB = np.column_stack([o.db_col for o in opts_t])
+        U_j = U_mats[a_pos]
+        M_act_xi[:, cursor : cursor + cnt] = (W_act_T @ U_j) @ dB
+        M_press_xi[:, cursor : cursor + cnt] = (W_pr_T @ U_j) @ dB
+        if n_fr > 0:
+            M_frozen_xi[:, cursor : cursor + cnt] = (W_fr_T @ U_j) @ dB
+        if comove_direct_intensities:
+            cj = int(act_cols[a_pos])
+            base_pr = model.pressure_intensities[:, cj]
+            for i_o, opt in enumerate(opts_t):
+                M_press_xi[:, cursor + i_o] += opt.pressure_intensities - base_pr
+        cursor += cnt
+
+    p_mask = np.asarray(primary_product_mask, dtype=bool)
+    p_idx = np.flatnonzero(p_mask)
+    s_idx = np.flatnonzero(~p_mask)
+    D_p = model.D_fin[:, p_idx]
+    D_s = model.D_fin[:, s_idx]
+
+    M_act_p = np.asarray(W_act_T @ D_p, dtype=np.float64)
+    M_press_p = np.asarray(W_pr_T @ D_p, dtype=np.float64)
+    M_frozen_p = np.asarray(W_fr_T @ D_p, dtype=np.float64) if n_fr > 0 else np.zeros((0, p_idx.size))
+
+    M_act_s = np.asarray(W_act_T @ D_s, dtype=np.float64)
+    M_press_s = np.asarray(W_pr_T @ D_s, dtype=np.float64)
+    M_frozen_s = np.asarray(W_fr_T @ D_s, dtype=np.float64) if n_fr > 0 else np.zeros((0, s_idx.size))
+
+    return RcotActiveContext(
+        active_cols=act_cols,
+        peer_mode=peer_mode,
+        comove_direct_intensities=comove_direct_intensities,
+        primary_product_mask=p_mask,
+        W_act=W_act_c,
+        U_lift_mats=U_mats,
+        peers_by_act=peers_by_act,
+        flat_peers=flat_peers,
+        M_act_xi=M_act_xi,
+        M_press_xi=M_press_xi,
+        M_frozen_xi=M_frozen_xi,
+        M_act_p=M_act_p,
+        M_press_p=M_press_p,
+        M_frozen_p=M_frozen_p,
+        M_act_s=M_act_s,
+        M_press_s=M_press_s,
+        M_frozen_s=M_frozen_s,
+        rec_dists=np.array([o.recipe_l1_dist for o in flat_peers], dtype=np.float64),
+        peer_act_idx=np.array([o.act_pos for o in flat_peers], dtype=np.int64),
+        S0_csc=S0_csc,
+        fallback_shares=fallback,
+        min_peer_output=float(min_peer_output),
+        min_peer_global_share=float(min_peer_global_share),
+        min_nonzero_inputs=int(min_nonzero_inputs),
+        max_peers=int(max_peers),
+        _peer_cache=peer_cache,
+    )
+
+
+def _group_flat_peers_by_apos(flat_peers: Sequence[PeerRecipeOption]) -> dict[int, list[tuple[int, PeerRecipeOption]]]:
+    """Group ``(flat_idx, PeerRecipeOption)`` by ``act_pos`` without assuming contiguous ordering."""
+    grouped: dict[int, list[tuple[int, PeerRecipeOption]]] = {}
+    for idx_o, opt in enumerate(flat_peers):
+        grouped.setdefault(int(opt.act_pos), []).append((idx_o, opt))
+    return grouped
+
+
+def expand_rcot_active_context(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    new_cols: Sequence[int],
+    *,
+    workers: int = 8,
+) -> RcotActiveContext:
+    """Incrementally append newly priced columns (with all their eligible peers) without rebuilding existing blocks."""
+    existing = {int(c) for c in ctx.active_cols.tolist()}
+    add_list: list[int] = []
+    for c in new_cols:
+        ci = int(c)
+        if ci not in existing:
+            existing.add(ci)
+            add_list.append(ci)
+    if not add_list:
+        return ctx
+
+    n = model.x0.size
+    p = cast(tuple[int, int], model.R.shape)[0]
+    k_old = ctx.active_cols.size
+    k_add = len(add_list)
+    k_new = k_old + k_add
+    m_old = len(ctx.flat_peers)
+
+    E_new = np.zeros((n, k_add), dtype=np.float64)
+    for i, cj in enumerate(add_list):
+        E_new[cj, i] = 1.0
+    W_new = solve_adjoint_leontief_parallel(model.A0, E_new, workers=workers)
+    all_cols = np.concatenate([ctx.active_cols, np.asarray(add_list, dtype=np.int64)])
+    W_all = np.hstack([ctx.W_act, W_new])
+
+    row_prod = model.R.tocsc().indices
+    chi_all = np.sum(model.B0, axis=0)
+    x0_prod = np.asarray(model.R.dot(model.x0), dtype=np.float64).reshape(-1)
+    cols_by_prod = [np.flatnonzero(row_prod == pid) for pid in range(p)]
+
+    U_mats = list(ctx.U_lift_mats)
+    peers_by_act = list(ctx.peers_by_act)
+    flat_peers = list(ctx.flat_peers)
+    new_peers_by_pos: list[tuple[PeerRecipeOption, ...]] = []
+    new_flat_peers: list[PeerRecipeOption] = []
+    peer_cache = dict(ctx._peer_cache)
+
+    for rel_i, col_j in enumerate(add_list):
+        a_pos = k_old + rel_i
+        pid = int(row_prod[col_j])
+        U_mats.append(
+            build_column_lift_operator(col_j, ctx.S0_csc, ctx.fallback_shares, row_prod, n, p)
+        )
+        if model.excluded_recipe_prod_mask[pid]:
+            opts: list[PeerRecipeOption] = []
+        elif col_j in peer_cache:
+            opts = [replace(o, act_pos=a_pos) for o in peer_cache[col_j]]
+        else:
+            opts = eligible_peer_recipes_for_column(
+                col_j, candidate_peer_cols=cols_by_prod[pid],
+                B0=model.B0, chi_all=chi_all, x0=model.x0, x0_prod_total=float(x0_prod[pid]),
+                cell_labels=model.cell_labels, pressure_intensities=model.pressure_intensities,
+                peer_mode=ctx.peer_mode, min_peer_output=ctx.min_peer_output,
+                min_peer_global_share=ctx.min_peer_global_share,
+                min_nonzero_inputs=ctx.min_nonzero_inputs, max_peers=ctx.max_peers,
+                comove_direct_intensities=ctx.comove_direct_intensities, act_pos=a_pos,
+            )
+            peer_cache[col_j] = tuple(opts)
+        opts_t = tuple(opts)
+        peers_by_act.append(opts_t)
+        new_peers_by_pos.append(opts_t)
+        flat_peers.extend(opts_t)
+        new_flat_peers.extend(opts_t)
+
+    m_add = len(new_flat_peers)
+    m_new = m_old + m_add
+    n_pr = model.pressure_intensities.shape[0]
+    n_fr = model.W_frozen.shape[1]
+
+    M_act_xi = np.zeros((k_new, m_new), dtype=np.float64)
+    if k_old > 0 and m_old > 0:
+        M_act_xi[:k_old, :m_old] = ctx.M_act_xi
+
+    # Bottom-left block: project ONLY newly added rows (W_new.T) onto existing peers (safe for non-contiguous order)
+    W_new_T = W_new.T
+    if m_old > 0:
+        for a_pos, items in _group_flat_peers_by_apos(ctx.flat_peers).items():
+            idxs = [it[0] for it in items]
+            dB = np.column_stack([it[1].db_col for it in items])
+            M_act_xi[k_old:, idxs] = (W_new_T @ U_mats[a_pos]) @ dB
+
+    # Right columns: project ALL rows (W_all.T), pressures, and frozen rows onto ONLY new peers
+    M_press_xi = np.zeros((n_pr, m_new), dtype=np.float64)
+    M_frozen_xi = np.zeros((n_fr, m_new), dtype=np.float64)
+    if m_old > 0:
+        M_press_xi[:, :m_old] = ctx.M_press_xi
+        if n_fr > 0:
+            M_frozen_xi[:, :m_old] = ctx.M_frozen_xi
+
+    if m_add > 0:
+        W_all_T = W_all.T
+        W_pr_T = model.W_pressures.T
+        W_fr_T = model.W_frozen.T
+        cursor = m_old
+        for rel_i, opts_t in enumerate(new_peers_by_pos):
+            if not opts_t:
+                continue
+            a_pos = k_old + rel_i
+            cnt = len(opts_t)
+            dB = np.column_stack([o.db_col for o in opts_t])
+            U_j = U_mats[a_pos]
+            M_act_xi[:, cursor : cursor + cnt] = (W_all_T @ U_j) @ dB
+            M_press_xi[:, cursor : cursor + cnt] = (W_pr_T @ U_j) @ dB
+            if n_fr > 0:
+                M_frozen_xi[:, cursor : cursor + cnt] = (W_fr_T @ U_j) @ dB
+            if ctx.comove_direct_intensities:
+                cj = int(all_cols[a_pos])
+                base_pr = model.pressure_intensities[:, cj]
+                for i_o, opt in enumerate(opts_t):
+                    M_press_xi[:, cursor + i_o] += opt.pressure_intensities - base_pr
+            cursor += cnt
+
+    p_idx = np.flatnonzero(ctx.primary_product_mask)
+    s_idx = np.flatnonzero(~ctx.primary_product_mask)
+    M_act_p_add = np.asarray(W_new_T @ model.D_fin[:, p_idx], dtype=np.float64)
+    M_act_s_add = np.asarray(W_new_T @ model.D_fin[:, s_idx], dtype=np.float64)
+    M_act_p = np.vstack([ctx.M_act_p, M_act_p_add]) if k_old > 0 else M_act_p_add
+    M_act_s = np.vstack([ctx.M_act_s, M_act_s_add]) if k_old > 0 else M_act_s_add
+
+    rec_dists_add = np.array([o.recipe_l1_dist for o in new_flat_peers], dtype=np.float64)
+    peer_act_add = np.array([o.act_pos for o in new_flat_peers], dtype=np.int64)
+    rec_dists = np.concatenate([ctx.rec_dists, rec_dists_add]) if m_old > 0 else rec_dists_add
+    peer_act_idx = np.concatenate([ctx.peer_act_idx, peer_act_add]) if m_old > 0 else peer_act_add
+
+    return RcotActiveContext(
+        active_cols=all_cols,
+        peer_mode=ctx.peer_mode,
+        comove_direct_intensities=ctx.comove_direct_intensities,
+        primary_product_mask=ctx.primary_product_mask,
+        W_act=W_all,
+        U_lift_mats=U_mats,
+        peers_by_act=peers_by_act,
+        flat_peers=flat_peers,
+        M_act_xi=M_act_xi,
+        M_press_xi=M_press_xi,
+        M_frozen_xi=M_frozen_xi,
+        M_act_p=M_act_p,
+        M_press_p=ctx.M_press_p,
+        M_frozen_p=ctx.M_frozen_p,
+        M_act_s=M_act_s,
+        M_press_s=ctx.M_press_s,
+        M_frozen_s=ctx.M_frozen_s,
+        rec_dists=rec_dists,
+        peer_act_idx=peer_act_idx,
+        S0_csc=ctx.S0_csc,
+        fallback_shares=ctx.fallback_shares,
+        min_peer_output=ctx.min_peer_output,
+        min_peer_global_share=ctx.min_peer_global_share,
+        min_nonzero_inputs=ctx.min_nonzero_inputs,
+        max_peers=ctx.max_peers,
+        _proj_cache={},
+        _peer_cache=peer_cache,
+        _peer_mat_cache=dict(ctx._peer_mat_cache),
+    )
+
+
+def expand_rcot_active_peers(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    new_peer_pairs: Sequence[tuple[int, int]],
+    *,
+    workers: int = 8,
+) -> RcotActiveContext:
+    """Incrementally append individual ``(col_j, peer_col)`` recipe options (Dantzig-Wolfe peer CG).
+
+    Adding an omitted peer option for an already-active column ``col_j`` adds
+    ZERO new ``x_act_def`` rows and ONLY one new column in ``M_act_xi``.
+    Activating a previously inactive column adds ONE new row and ONLY the
+    requested peer option(s) rather than all ~40 peers of that column.
+    """
+    existing_pairs = {(int(o.col_j), int(o.peer_col)) for o in ctx.flat_peers}
+    dedup_pairs: list[tuple[int, int]] = []
+    for cj_raw, pc_raw in new_peer_pairs:
+        pair = (int(cj_raw), int(pc_raw))
+        if pair not in existing_pairs:
+            existing_pairs.add(pair)
+            dedup_pairs.append(pair)
+    if not dedup_pairs:
+        return ctx
+
+    n = model.x0.size
+    p = cast(tuple[int, int], model.R.shape)[0]
+    row_prod = model.R.tocsc().indices
+    chi_all = np.sum(model.B0, axis=0)
+    x0_prod = np.asarray(model.R.dot(model.x0), dtype=np.float64).reshape(-1)
+    cols_by_prod = [np.flatnonzero(row_prod == pid) for pid in range(p)]
+
+    col_to_apos: dict[int, int] = {int(c): i for i, c in enumerate(ctx.active_cols.tolist())}
+    k_old = ctx.active_cols.size
+    m_old = len(ctx.flat_peers)
+
+    peer_cache = dict(ctx._peer_cache)
+    # Resolve requested options against eligible peer lists first so we never add empty columns
+    resolved_opts: list[tuple[int, PeerRecipeOption]] = []
+    for cj, pc in dedup_pairs:
+        pid = int(row_prod[cj])
+        if model.excluded_recipe_prod_mask[pid]:
+            continue
+        opts_j = peer_cache.get(cj)
+        if opts_j is None:
+            opts_list = eligible_peer_recipes_for_column(
+                cj, candidate_peer_cols=cols_by_prod[pid],
+                B0=model.B0, chi_all=chi_all, x0=model.x0, x0_prod_total=float(x0_prod[pid]),
+                cell_labels=model.cell_labels, pressure_intensities=model.pressure_intensities,
+                peer_mode=ctx.peer_mode, min_peer_output=ctx.min_peer_output,
+                min_peer_global_share=ctx.min_peer_global_share,
+                min_nonzero_inputs=ctx.min_nonzero_inputs, max_peers=ctx.max_peers,
+                comove_direct_intensities=ctx.comove_direct_intensities,
+            )
+            opts_j = tuple(opts_list)
+            peer_cache[cj] = opts_j
+        match = next((o for o in opts_j if int(o.peer_col) == pc), None)
+        if match is not None:
+            resolved_opts.append((cj, match))
+
+    if not resolved_opts:
+        return ctx
+
+    add_cols: list[int] = []
+    U_mats = list(ctx.U_lift_mats)
+    peers_by_act_lists: list[list[PeerRecipeOption]] = [list(t) for t in ctx.peers_by_act]
+    for cj, _ in resolved_opts:
+        if cj not in col_to_apos:
+            col_to_apos[cj] = k_old + len(add_cols)
+            add_cols.append(cj)
+            U_mats.append(
+                build_column_lift_operator(cj, ctx.S0_csc, ctx.fallback_shares, row_prod, n, p)
+            )
+            peers_by_act_lists.append([])
+
+    k_add = len(add_cols)
+    k_new = k_old + k_add
+    if k_add > 0:
+        E_new = np.zeros((n, k_add), dtype=np.float64)
+        for i, cj in enumerate(add_cols):
+            E_new[cj, i] = 1.0
+        W_new = solve_adjoint_leontief_parallel(model.A0, E_new, workers=workers)
+        all_cols = np.concatenate([ctx.active_cols, np.asarray(add_cols, dtype=np.int64)])
+        W_all = np.hstack([ctx.W_act, W_new])
+    else:
+        W_new = np.zeros((n, 0), dtype=np.float64)
+        all_cols = ctx.active_cols.copy()
+        W_all = ctx.W_act
+
+    new_flat_peers: list[PeerRecipeOption] = []
+    for cj, opt in resolved_opts:
+        a_pos = col_to_apos[cj]
+        opt_bound = replace(opt, act_pos=a_pos)
+        peers_by_act_lists[a_pos].append(opt_bound)
+        new_flat_peers.append(opt_bound)
+
+    flat_peers = list(ctx.flat_peers) + new_flat_peers
+    peers_by_act = [tuple(lst) for lst in peers_by_act_lists]
+    m_add = len(new_flat_peers)
+    m_new = m_old + m_add
+    n_pr = model.pressure_intensities.shape[0]
+    n_fr = model.W_frozen.shape[1]
+
+    M_act_xi = np.zeros((k_new, m_new), dtype=np.float64)
+    if k_old > 0 and m_old > 0:
+        M_act_xi[:k_old, :m_old] = ctx.M_act_xi
+
+    if k_add > 0 and m_old > 0:
+        W_new_T = W_new.T
+        for a_pos, items in _group_flat_peers_by_apos(ctx.flat_peers).items():
+            idxs = [it[0] for it in items]
+            dB = np.column_stack([it[1].db_col for it in items])
+            M_act_xi[k_old:, idxs] = (W_new_T @ U_mats[a_pos]) @ dB
+
+    M_press_xi = np.zeros((n_pr, m_new), dtype=np.float64)
+    M_frozen_xi = np.zeros((n_fr, m_new), dtype=np.float64)
+    if m_old > 0:
+        M_press_xi[:, :m_old] = ctx.M_press_xi
+        if n_fr > 0:
+            M_frozen_xi[:, :m_old] = ctx.M_frozen_xi
+
+    W_all_T = W_all.T
+    W_pr_T = model.W_pressures.T
+    W_fr_T = model.W_frozen.T
+    for a_pos, items in _group_flat_peers_by_apos(new_flat_peers).items():
+        idxs = [m_old + it[0] for it in items]
+        dB = np.column_stack([it[1].db_col for it in items])
+        U_j = U_mats[a_pos]
+        M_act_xi[:, idxs] = (W_all_T @ U_j) @ dB
+        M_press_xi[:, idxs] = (W_pr_T @ U_j) @ dB
+        if n_fr > 0:
+            M_frozen_xi[:, idxs] = (W_fr_T @ U_j) @ dB
+        if ctx.comove_direct_intensities:
+            cj = int(all_cols[a_pos])
+            base_pr = model.pressure_intensities[:, cj]
+            for gi, opt in zip(idxs, (it[1] for it in items), strict=True):
+                M_press_xi[:, gi] += opt.pressure_intensities - base_pr
+
+    if k_add > 0:
+        p_idx = np.flatnonzero(ctx.primary_product_mask)
+        s_idx = np.flatnonzero(~ctx.primary_product_mask)
+        M_act_p_add = np.asarray(W_new.T @ model.D_fin[:, p_idx], dtype=np.float64)
+        M_act_s_add = np.asarray(W_new.T @ model.D_fin[:, s_idx], dtype=np.float64)
+        M_act_p = np.vstack([ctx.M_act_p, M_act_p_add]) if k_old > 0 else M_act_p_add
+        M_act_s = np.vstack([ctx.M_act_s, M_act_s_add]) if k_old > 0 else M_act_s_add
+    else:
+        M_act_p = ctx.M_act_p
+        M_act_s = ctx.M_act_s
+
+    rec_dists_add = np.array([o.recipe_l1_dist for o in new_flat_peers], dtype=np.float64)
+    peer_act_add = np.array([o.act_pos for o in new_flat_peers], dtype=np.int64)
+    rec_dists = np.concatenate([ctx.rec_dists, rec_dists_add]) if m_old > 0 else rec_dists_add
+    peer_act_idx = np.concatenate([ctx.peer_act_idx, peer_act_add]) if m_old > 0 else peer_act_add
+
+    return RcotActiveContext(
+        active_cols=all_cols,
+        peer_mode=ctx.peer_mode,
+        comove_direct_intensities=ctx.comove_direct_intensities,
+        primary_product_mask=ctx.primary_product_mask,
+        W_act=W_all,
+        U_lift_mats=U_mats,
+        peers_by_act=peers_by_act,
+        flat_peers=flat_peers,
+        M_act_xi=M_act_xi,
+        M_press_xi=M_press_xi,
+        M_frozen_xi=M_frozen_xi,
+        M_act_p=M_act_p,
+        M_press_p=ctx.M_press_p,
+        M_frozen_p=ctx.M_frozen_p,
+        M_act_s=M_act_s,
+        M_press_s=ctx.M_press_s,
+        M_frozen_s=ctx.M_frozen_s,
+        rec_dists=rec_dists,
+        peer_act_idx=peer_act_idx,
+        S0_csc=ctx.S0_csc,
+        fallback_shares=ctx.fallback_shares,
+        min_peer_output=ctx.min_peer_output,
+        min_peer_global_share=ctx.min_peer_global_share,
+        min_nonzero_inputs=ctx.min_nonzero_inputs,
+        max_peers=ctx.max_peers,
+        _proj_cache={},
+        _peer_cache=peer_cache,
+        _peer_mat_cache=dict(ctx._peer_mat_cache),
+    )
+
+
+def _project_matrix_on_context(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    W_rows: np.ndarray,
+    *,
+    use_rec: bool,
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
+    """Project adjoint rows ``W_rows (N, m)`` onto ``(xi, dF_primary, dF_secondary)`` with caching."""
+    W_arr = np.ascontiguousarray(W_rows, dtype=np.float64)
+    w_sig = hashlib.blake2b(W_arr.view(np.uint8), digest_size=16).digest()
+    cache_key = (w_sig, W_arr.shape, int(ctx.active_cols.size), len(ctx.flat_peers), bool(use_rec))
+    cached = ctx._proj_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    W_T = W_arr.T  # (m, N)
+    p_idx = np.flatnonzero(ctx.primary_product_mask)
+    s_idx = np.flatnonzero(~ctx.primary_product_mask)
+    M_p = np.asarray(W_T @ model.D_fin[:, p_idx], dtype=np.float64)
+    M_s = np.asarray(W_T @ model.D_fin[:, s_idx], dtype=np.float64)
+    if not use_rec:
+        out = (None, M_p, M_s)
+        ctx._proj_cache[cache_key] = out
+        return out
+    m_rows = W_arr.shape[1]
+    m_peer = len(ctx.flat_peers)
+    M_xi = np.zeros((m_rows, m_peer), dtype=np.float64)
+    for a_pos, items in _group_flat_peers_by_apos(ctx.flat_peers).items():
+        idxs = [it[0] for it in items]
+        dB = np.column_stack([it[1].db_col for it in items])
+        M_xi[:, idxs] = (W_T @ ctx.U_lift_mats[a_pos]) @ dB
+    out = (M_xi, M_p, M_s)
+    ctx._proj_cache[cache_key] = out
+    return out
+
+
+# ============================================================================
+# Exact Full-Dimension Reconstruction & Fail-Closed Validation
+# ============================================================================
+
+
+def reconstruct_rcot_state(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    env: RcotEnvelope,
+    *,
+    xi_opt: np.ndarray,
+    dF_primary: np.ndarray,
+    dF_secondary: np.ndarray,
+    target_matrix: csr_matrix,
+    target_rhs: np.ndarray,
+    A0_csc: csc_matrix | None = None,
+) -> RcotReconstructedState:
+    """Reconstruct exact sparse ``(A_1, x_1, y_1)`` over all ``N`` cells and certify productivity."""
+    n = model.x0.size
+    p = cast(tuple[int, int], model.R.shape)[0]
+    p_idx = np.flatnonzero(ctx.primary_product_mask)
+    s_idx = np.flatnonzero(~ctx.primary_product_mask)
+
+    dF_all = np.zeros(p, dtype=np.float64)
+    dF_all[p_idx] = dF_primary
+    dF_all[s_idx] = dF_secondary
+    y1 = model.y0_bal + np.asarray(model.D_fin.dot(dF_all), dtype=np.float64).reshape(-1)
+
+    rhs_net = y1.copy()
+    delta_Ax_from_xi = np.zeros(n, dtype=np.float64)
+    col_db_weighted: dict[int, np.ndarray] = {}
+    if xi_opt.size > 0 and ctx.flat_peers:
+        for o_i, opt in enumerate(ctx.flat_peers):
+            xv = float(xi_opt[o_i])
+            if xv <= 1.0e-15:
+                continue
+            if opt.act_pos not in col_db_weighted:
+                col_db_weighted[opt.act_pos] = xv * opt.db_col
+            else:
+                col_db_weighted[opt.act_pos] = col_db_weighted[opt.act_pos] + xv * opt.db_col
+        for a_pos, db_sum in col_db_weighted.items():
+            lifted = np.asarray(ctx.U_lift_mats[a_pos].dot(db_sum), dtype=np.float64).reshape(-1)
+            delta_Ax_from_xi += lifted
+            rhs_net += lifted
+
+    max_mod_colsum = 0.0
+    modified_b1: dict[int, tuple[int, np.ndarray]] = {}
+    col_updates: dict[int, np.ndarray] = {}
+    if col_db_weighted:
+        x1_l0, _, _ = solve_leontief_sparse(model.A0, rhs_net, transpose=False, tol=1.0e-11)
+        for a_pos, db_sum in col_db_weighted.items():
+            cj = int(ctx.active_cols[a_pos])
+            xj = float(x1_l0[cj])
+            if xj <= 1.0e-12:
+                continue
+            b1_j = np.maximum(0.0, model.B0[:, cj] + db_sum / xj)
+            col_vec = np.asarray(ctx.U_lift_mats[a_pos].dot(b1_j), dtype=np.float64).reshape(-1)
+            col_updates[cj] = col_vec
+            max_mod_colsum = max(max_mod_colsum, float(col_vec.sum()))
+            modified_b1[a_pos] = (cj, b1_j)
+
+    if col_updates:
+        A0_csc_use = model.A0.tocsc() if A0_csc is None else A0_csc
+        A1_csc_ro, A1 = replace_csc_columns_fast(A0_csc_use, col_updates)
+        B1 = (model.R @ A1).toarray()
+    else:
+        A1_csc_ro = None
+        A1 = model.A0
+        B1 = model.B0
+
+    # Solve (I - A_1) [x_1, z] = [y_1, 1] in ONE 2-column SpMM (halves memory traffic on A_1)
+    xz_mat, lin_ok, neumann_ok = solve_leontief_sparse(
+        A1, np.column_stack([y1, np.ones(n, dtype=np.float64)]), transpose=False, tol=1.0e-11,
+    )
+    x1 = np.asarray(xz_mat[:, 0], dtype=np.float64).reshape(-1)
+    z_cw = np.asarray(xz_mat[:, 1], dtype=np.float64).reshape(-1)
+    prod_ok, rho_cw = certify_productivity_collatz_wielandt(A1, tol=1.0e-7, z_precomputed=z_cw)
+    A1_x1 = np.asarray(A1.dot(x1), dtype=np.float64).reshape(-1)
+    bal_err = float(np.max(np.abs(x1 - A1_x1 - y1), initial=0.0))
+    dx = x1 - model.x0
+
+    # Independent audit identities:
+    # 1. R(y_1 - y_0) == dF_all
+    fd_agg_err = float(
+        np.max(np.abs(np.asarray(model.R.dot(y1 - model.y0_bal), dtype=np.float64).reshape(-1) - dF_all), initial=0.0)
+    )
+    # 2. A_1 x_1 == A_0 x_1 + sum_{j,o} (U_j db_{j,o}) xi_{j,o}
+    A0_x1_plus_xi = np.asarray(model.A0.dot(x1), dtype=np.float64).reshape(-1) + delta_Ax_from_xi
+    rec_bal_err = float(np.max(np.abs(A1_x1 - A0_x1_plus_xi), initial=0.0))
+    # 3. Fixed supplier-share lift consistency on every modified column: R A_1[:,j] == b_{1,j} and A_1[:,j] == U_j b_{1,j}
+    sup_lift_err = 0.0
+    if modified_b1 and A1_csc_ro is not None:
+        for a_pos, (cj, b1_j) in modified_b1.items():
+            col_actual = A1_csc_ro[:, cj].toarray().reshape(-1)
+            col_expected = col_updates[cj]
+            b_actual = B1[:, cj]
+            sup_lift_err = max(
+                sup_lift_err,
+                float(np.max(np.abs(col_actual - col_expected), initial=0.0)),
+                float(np.max(np.abs(b_actual - b1_j), initial=0.0)),
+            )
+
+    pr_1 = model.pressure_intensities.copy()
+    if ctx.comove_direct_intensities and xi_opt.size > 0 and ctx.flat_peers:
+        for o_i, opt in enumerate(ctx.flat_peers):
+            xv = float(xi_opt[o_i])
+            if xv <= 1.0e-15:
+                continue
+            cj = opt.col_j
+            xj = float(x1[cj])
+            if xj <= 1.0e-12:
+                continue
+            sh = xv / xj
+            pr_1[:, cj] += sh * (opt.pressure_intensities - model.pressure_intensities[:, cj])
+        delta_pr = pr_1 @ x1 - model.pressure_intensities @ model.x0
+    else:
+        delta_pr = model.pressure_intensities @ dx
+
+    va0 = float(np.sum(model.y0_bal))
+    va_frac = float(np.sum(y1 - model.y0_bal)) / va0 if abs(va0) > 1.0e-12 else 0.0
+
+    lam_rec = float(np.dot(ctx.rec_dists, xi_opt)) / env.H_rec_all if (xi_opt.size > 0 and env.H_rec_all > 0.0) else 0.0
+    p_ratios = np.zeros(p_idx.size, dtype=np.float64)
+    for k_p, pid in enumerate(p_idx.tolist()):
+        vp = float(dF_primary[k_p])
+        if vp > 1.0e-12:
+            p_ratios[k_p] = (vp / float(env.F_plus[pid])) if env.F_plus[pid] > 0.0 else math.inf
+        elif vp < -1.0e-12:
+            p_ratios[k_p] = ((-vp) / float(env.F_minus[pid])) if env.F_minus[pid] > 0.0 else math.inf
+    lam_p_cell = float(np.max(p_ratios, initial=0.0))
+    bind_k = int(np.argmax(np.where(np.isfinite(p_ratios), p_ratios, 1.0e30))) if p_ratios.size else 0
+    bind_pid = int(p_idx[bind_k]) if (p_ratios.size and lam_p_cell > 0.0) else -1
+    lam_p_agg = float(np.sum(np.abs(dF_primary))) / env.H_F_primary if env.H_F_primary > 0.0 else 0.0
+    lam_p_real = max(lam_p_cell, lam_p_agg)
+
+    s_ratios = np.zeros(s_idx.size, dtype=np.float64)
+    for k_s, pid in enumerate(s_idx.tolist()):
+        vs = float(dF_secondary[k_s])
+        if vs > 1.0e-12:
+            s_ratios[k_s] = (vs / float(env.F_plus[pid])) if env.F_plus[pid] > 0.0 else math.inf
+        elif vs < -1.0e-12:
+            s_ratios[k_s] = ((-vs) / float(env.F_minus[pid])) if env.F_minus[pid] > 0.0 else math.inf
+    lam_s_real = max(
+        float(np.max(s_ratios, initial=0.0)),
+        float(np.sum(np.abs(dF_secondary))) / env.H_F_secondary if env.H_F_secondary > 0.0 else 0.0,
+    )
+
+    y0_nn = model.y0_bal >= -1.0e-9
+    min_y1_nn = float(np.min(y1[y0_nn])) if y0_nn.any() else 0.0
+    y0_neg = ~y0_nn
+    max_y1_worsen = float(np.max(np.maximum(0.0, model.y0_bal[y0_neg] - y1[y0_neg]))) if y0_neg.any() else 0.0
+    min_A1 = float(A1.data.min()) if A1.nnz else 0.0
+
+    t_eval = np.asarray(target_matrix.dot(dx), dtype=np.float64).reshape(-1)
+    err_t = float(np.max(np.abs(t_eval - target_rhs), initial=0.0))
+    fr_idx = np.flatnonzero(model.frozen_zero_mask)
+    err_fr = float(np.max(np.abs(x1[fr_idx]), initial=0.0)) if fr_idx.size else 0.0
+    inact_idx = np.flatnonzero(model.x0 <= 1.0e-12)
+    err_inact = float(np.max(np.abs(x1[inact_idx]), initial=0.0)) if inact_idx.size else 0.0
+
+    return RcotReconstructedState(
+        A1=A1, B1=B1, x1=x1, y1=y1, dx=dx, dF_all=dF_all,
+        pressure_intensities_1=pr_1,
+        delta_pressures=np.asarray(delta_pr, dtype=np.float64),
+        va_change_frac=va_frac,
+        lambda_rec_realized=lam_rec,
+        lambda_primary_realized=lam_p_real,
+        lambda_primary_cell_max=lam_p_cell,
+        lambda_primary_agg_ratio=lam_p_agg,
+        binding_primary_product_idx=bind_pid,
+        lambda_secondary_realized=lam_s_real,
+        max_balance_error=bal_err,
+        min_x1_all=float(np.min(x1)),
+        min_y1_nonneg_y0=min_y1_nn,
+        max_y1_neg_worsening=max_y1_worsen,
+        min_A1_entry=min_A1,
+        max_A1_modified_colsum=max_mod_colsum,
+        linear_solve_converged=lin_ok,
+        neumann_series_converged=neumann_ok,
+        productivity_certified=prod_ok,
+        collatz_wielandt_bound=rho_cw,
+        max_target_error=err_t,
+        max_abs_frozen_x1=err_fr,
+        max_abs_inactive_x0_x1=err_inact,
+        max_fd_agg_error=fd_agg_err,
+        max_recipe_balance_error=rec_bal_err,
+        max_supplier_lift_error=sup_lift_err,
+    )
+
+
+def validate_rcot_solution(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    env: RcotEnvelope,
+    recon: RcotReconstructedState,
+    spec: RcotLPProblemSpec,
+    *,
+    xi_opt: np.ndarray,
+    dF_primary: np.ndarray,
+    dF_secondary: np.ndarray,
+    primary_stretch_opt: float,
+    lp_obj_reconstructed_units: float,
+    tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
+    raw_lp_x: np.ndarray | None = None,
+    A_eq: csr_matrix | None = None,
+    b_eq: np.ndarray | None = None,
+    A_ub: csr_matrix | None = None,
+    b_ub: np.ndarray | None = None,
+    bounds: Sequence[tuple[float | None, float | None]] | None = None,
+) -> RcotValidationReport:
+    """Central fail-closed validator checking ALL constraints directly on ``recon``."""
+    p_idx = np.flatnonzero(ctx.primary_product_mask)
+    s_idx = np.flatnonzero(~ctx.primary_product_mask)
+    checks: dict[str, bool] = {}
+
+    # 0. Explicit finite-value guard across every state vector and scalar
+    finite_ok = bool(
+        np.all(np.isfinite(recon.x1))
+        and np.all(np.isfinite(recon.y1))
+        and np.all(np.isfinite(recon.dx))
+        and np.all(np.isfinite(recon.dF_all))
+        and np.all(np.isfinite(recon.delta_pressures))
+        and (recon.A1.nnz == 0 or np.all(np.isfinite(recon.A1.data)))
+        and np.all(np.isfinite(xi_opt))
+        and np.all(np.isfinite(dF_primary))
+        and np.all(np.isfinite(dF_secondary))
+        and math.isfinite(recon.va_change_frac)
+        and math.isfinite(recon.lambda_rec_realized)
+        and math.isfinite(recon.lambda_primary_realized)
+        and math.isfinite(recon.lambda_secondary_realized)
+        and math.isfinite(recon.max_balance_error)
+        and math.isfinite(recon.max_fd_agg_error)
+        and math.isfinite(recon.max_recipe_balance_error)
+        and math.isfinite(recon.max_supplier_lift_error)
+        and math.isfinite(lp_obj_reconstructed_units)
+        and math.isfinite(primary_stretch_opt)
+    )
+    checks["finite_ok"] = finite_ok
+
+    # 1. Exact Leontief balance (abs + rel)
+    x1_inf = max(1.0, float(np.max(np.abs(recon.x1), initial=1.0))) if np.all(np.isfinite(recon.x1)) else math.inf
+    bal_tol = tols.balance_abs + tols.balance_rel * x1_inf
+    checks["balance_ok"] = bool(
+        finite_ok and recon.linear_solve_converged and recon.max_balance_error <= bal_tol
+    )
+
+    # 2. Output non-negativity everywhere
+    checks["x1_nonneg_ok"] = bool(finite_ok and recon.min_x1_all >= -tols.x1_min)
+
+    # 3. Frozen & explicit baseline-inactive (x0 == 0) zero-output policy
+    inact_ok = bool(finite_ok and recon.max_abs_frozen_x1 <= tols.inactive_x0_zero)
+    if not spec.allow_inactive_activation:
+        inact_ok = inact_ok and bool(recon.max_abs_inactive_x0_x1 <= tols.inactive_x0_zero)
+    checks["inactive_x0_ok"] = inact_ok
+
+    # 4. Final-use admissibility & independent product final-demand aggregation R(y1 - y0) == dF_all
+    checks["y1_admissible_ok"] = bool(
+        finite_ok
+        and recon.min_y1_nonneg_y0 >= -tols.y1_min
+        and recon.max_y1_neg_worsening <= tols.y1_min
+    )
+    dF_inf = max(1.0, float(np.max(np.abs(recon.dF_all), initial=1.0))) if np.all(np.isfinite(recon.dF_all)) else math.inf
+    fd_agg_tol = tols.envelope_abs + tols.envelope_rel * dF_inf
+    checks["fd_agg_ok"] = bool(finite_ok and recon.max_fd_agg_error <= fd_agg_tol)
+
+    # 5. Non-negative A_1, Collatz-Wielandt productivity, independent recipe-activity & supplier-lift identities
+    checks["A1_nonneg_ok"] = bool(finite_ok and recon.min_A1_entry >= -tols.A1_min_entry)
+    checks["productivity_ok"] = bool(
+        finite_ok
+        and recon.productivity_certified
+        and math.isfinite(recon.collatz_wielandt_bound)
+        and recon.collatz_wielandt_bound < 1.0
+    )
+    checks["recipe_identity_ok"] = bool(finite_ok and recon.max_recipe_balance_error <= bal_tol)
+    checks["supplier_lift_ok"] = bool(finite_ok and recon.max_supplier_lift_error <= 1.0e-8)
+
+    # 6. Linear target equalities (abs + rel) & optional output/FD sign guards
+    t_eval = np.asarray(spec.target_matrix.dot(recon.dx), dtype=np.float64).reshape(-1)
+    t_err = np.abs(t_eval - spec.target_rhs)
+    t_tol = tols.target_abs + tols.target_rel * np.maximum(1.0, np.abs(spec.target_rhs))
+    tgt_ok = bool(finite_ok and np.all(np.isfinite(t_err)) and np.all(t_err <= t_tol))
+    if spec.sign_guard_matrix is not None:
+        g_eval = np.asarray(spec.sign_guard_matrix.dot(recon.dx), dtype=np.float64).reshape(-1)
+        tgt_ok = tgt_ok and bool(np.all(np.isfinite(g_eval)) and float(np.min(g_eval, initial=0.0)) >= -tols.sign_guard_tol)
+    if spec.primary_fd_sign_mask is not None:
+        tgt_ok = tgt_ok and bool(float(np.min(spec.primary_fd_sign_mask * dF_primary, initial=0.0)) >= -tols.sign_guard_tol)
+    checks["target_ok"] = tgt_ok
+
+    # 7. Primary & secondary final-demand envelopes (or exact fixed_secondary_fd equality)
+    lam_p_lim = recon.lambda_primary_realized if spec.objective == "min_primary_stretch" else spec.primary_lambda_cap
+    p_ok = finite_ok
+    if p_ok and lam_p_lim is not None:
+        up_p = lam_p_lim * env.F_plus[p_idx]
+        lo_p = np.minimum(model.F0_pos[p_idx], lam_p_lim * env.F_minus[p_idx])
+        p_ok = bool(
+            np.all(dF_primary <= up_p + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, up_p))
+            and np.all(-dF_primary <= lo_p + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, lo_p))
+            and float(np.sum(np.abs(dF_primary))) <= lam_p_lim * env.H_F_primary + tols.envelope_abs + tols.envelope_rel * max(1.0, lam_p_lim * env.H_F_primary)
+        )
+    if not finite_ok:
+        s_ok = False
+    elif spec.fixed_secondary_fd is not None:
+        fixed_s = np.asarray(spec.fixed_secondary_fd, dtype=np.float64).reshape(-1)
+        s_tol = tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, np.abs(fixed_s))
+        s_ok = bool(fixed_s.size == dF_secondary.size and np.all(np.abs(dF_secondary - fixed_s) <= s_tol))
+    elif not spec.allow_secondary_fd:
+        s_ok = bool(float(np.max(np.abs(dF_secondary), initial=0.0)) <= tols.envelope_abs)
+    else:
+        up_s = spec.secondary_lambda_cap * env.F_plus[s_idx]
+        lo_s = np.minimum(model.F0_pos[s_idx], spec.secondary_lambda_cap * env.F_minus[s_idx])
+        s_ok = bool(
+            np.all(dF_secondary <= up_s + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, up_s))
+            and np.all(-dF_secondary <= lo_s + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, lo_s))
+            and float(np.sum(np.abs(dF_secondary))) <= spec.secondary_lambda_cap * env.H_F_secondary + tols.envelope_abs + tols.envelope_rel * max(1.0, spec.secondary_lambda_cap * env.H_F_secondary)
+        )
+    checks["demand_envelope_ok"] = bool(p_ok and s_ok)
+
+    # 8. Protected floors & expansion caps across ALL products (primary and secondary)
+    fl_ok = finite_ok
+    if fl_ok and spec.protected_floor_mask is not None:
+        pm_all = np.asarray(spec.protected_floor_mask, dtype=bool)
+        if pm_all.any():
+            fl_ok = fl_ok and bool(float(np.min(recon.dF_all[pm_all], initial=0.0)) >= -tols.envelope_abs)
+    if fl_ok and spec.expansion_cap_mask is not None:
+        em_all = np.asarray(spec.expansion_cap_mask, dtype=bool)
+        if em_all.any():
+            fl_ok = fl_ok and bool(float(np.max(recon.dF_all[em_all], initial=0.0)) <= tols.envelope_abs)
+    checks["floors_and_caps_ok"] = fl_ok
+
+    # 9. Recipe adoption, local delta_hist, and economy-wide H_rec bounds
+    if not finite_ok:
+        rec_ok = False
+    elif not spec.allow_recipes or spec.recipe_lambda <= 0.0:
+        rec_ok = bool(float(np.max(np.abs(xi_opt), initial=0.0)) <= tols.recipe_abs)
+    else:
+        rec_ok = bool(float(np.min(xi_opt, initial=0.0)) >= -tols.recipe_abs)
+        if xi_opt.size > 0 and ctx.flat_peers:
+            k_act = ctx.active_cols.size
+            xi_sum = np.zeros(k_act, dtype=np.float64)
+            xi_dist = np.zeros(k_act, dtype=np.float64)
+            np.add.at(xi_sum, ctx.peer_act_idx, xi_opt)
+            np.add.at(xi_dist, ctx.peer_act_idx, xi_opt * ctx.rec_dists)
+            x_act = recon.x1[ctx.active_cols]
+            nu_lim = spec.nu * x_act
+            dh_lim = env.delta_hist[ctx.active_cols] * x_act
+            hrec_lim = spec.recipe_lambda * env.H_rec_all
+            rec_ok = rec_ok and bool(
+                np.all(xi_sum <= nu_lim + tols.recipe_abs + tols.recipe_rel * np.maximum(1.0, nu_lim))
+                and np.all(xi_dist <= dh_lim + tols.recipe_abs + tols.recipe_rel * np.maximum(1.0, dh_lim))
+                and float(xi_dist.sum()) <= hrec_lim + tols.recipe_abs + tols.recipe_rel * max(1.0, hrec_lim)
+            )
+    checks["recipe_bounds_ok"] = rec_ok
+
+    # 10. Pressure upper bounds and equalities (strict finite check so NaN never passes)
+    pr_ok = finite_ok
+    if pr_ok and spec.pressure_upper_bounds:
+        for p_i, ub_val in spec.pressure_upper_bounds.items():
+            dp_v = float(recon.delta_pressures[p_i])
+            if not (math.isfinite(dp_v) and math.isfinite(float(ub_val))):
+                pr_ok = False
+                break
+            p_base = abs(float(model.baseline_pressure_totals[p_i]))
+            ptol = tols.pressure_abs + tols.pressure_rel * max(1.0, p_base, abs(ub_val))
+            if dp_v > ub_val + ptol:
+                pr_ok = False
+    if pr_ok and spec.pressure_equalities:
+        for p_i, eq_val in spec.pressure_equalities.items():
+            dp_v = float(recon.delta_pressures[p_i])
+            if not (math.isfinite(dp_v) and math.isfinite(float(eq_val))):
+                pr_ok = False
+                break
+            p_base = abs(float(model.baseline_pressure_totals[p_i]))
+            ptol = tols.pressure_abs + tols.pressure_rel * max(1.0, p_base, abs(eq_val))
+            if abs(dp_v - eq_val) > ptol:
+                pr_ok = False
+    checks["pressure_bounds_ok"] = pr_ok
+
+    # 11. Value-added floor
+    checks["va_bound_ok"] = (
+        bool(finite_ok and recon.va_change_frac >= -tols.va_abs_frac) if spec.va_noncontracting else finite_ok
+    )
+
+    # 12. Independent objective agreement (never compare a solver variable to itself)
+    if spec.objective == "min_primary_stretch":
+        obj_rec = float(recon.lambda_primary_realized)
+    elif spec.objective == "min_pressure":
+        obj_rec = float(recon.delta_pressures[spec.objective_pressure_idx])
+    elif spec.objective == "max_va":
+        obj_rec = float(recon.va_change_frac)
+    elif spec.objective in ("min_product_fd", "max_product_fd"):
+        obj_rec = float(recon.dF_all[spec.objective_product_idx])
+    else:
+        obj_rec = math.nan
+    obj_gap = abs(obj_rec - lp_obj_reconstructed_units)
+    obj_tol = tols.obj_abs + tols.obj_rel * max(1.0, abs(lp_obj_reconstructed_units), abs(obj_rec))
+    checks["objective_agreement_ok"] = bool(
+        finite_ok and math.isfinite(obj_rec) and math.isfinite(obj_gap) and obj_gap <= obj_tol
+    )
+
+    # 13. Original unclipped LP variable bounds & constraint residuals (before np.maximum(..., 0))
+    raw_min_var = 0.0
+    raw_eq_err = 0.0
+    raw_ub_viol = 0.0
+    raw_ok = True
+    if raw_lp_x is not None:
+        rx = np.asarray(raw_lp_x, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(rx)):
+            raw_ok = False
+            raw_min_var = math.nan
+            raw_eq_err = math.inf
+            raw_ub_viol = math.inf
+        else:
+            raw_min_var = float(np.min(rx, initial=0.0))
+            if bounds is not None:
+                for i_b, (lo_b, hi_b) in enumerate(bounds):
+                    v_b = float(rx[i_b])
+                    if lo_b is not None and v_b < float(lo_b) - 1.0e-5 * max(1.0, abs(float(lo_b))):
+                        raw_ok = False
+                    if hi_b is not None and v_b > float(hi_b) + 1.0e-5 * max(1.0, abs(float(hi_b))):
+                        raw_ok = False
+            elif raw_min_var < -1.0e-5:
+                raw_ok = False
+            if A_eq is not None and b_eq is not None and b_eq.size > 0:
+                eq_r = np.abs(np.asarray(A_eq.dot(rx), dtype=np.float64).reshape(-1) - b_eq)
+                raw_eq_err = float(np.max(eq_r, initial=0.0))
+                eq_t = 1.0e-5 + 1.0e-6 * np.maximum(1.0, np.abs(b_eq))
+                if not bool(np.all(eq_r <= eq_t)):
+                    raw_ok = False
+            if A_ub is not None and b_ub is not None and b_ub.size > 0:
+                ub_r = np.maximum(0.0, np.asarray(A_ub.dot(rx), dtype=np.float64).reshape(-1) - b_ub)
+                raw_ub_viol = float(np.max(ub_r, initial=0.0))
+                ub_t = 1.0e-5 + 1.0e-6 * np.maximum(1.0, np.abs(b_ub))
+                if not bool(np.all(ub_r <= ub_t)):
+                    raw_ok = False
+    checks["raw_lp_ok"] = raw_ok
+
+    failed = tuple(k for k, v in checks.items() if not v)
+    return RcotValidationReport(
+        passed=len(failed) == 0,
+        checks=checks,
+        failed_checks=failed,
+        target_error_max=float(np.max(t_err, initial=0.0)) if np.all(np.isfinite(t_err)) else math.inf,
+        target_tol_max=float(np.max(t_tol, initial=tols.target_abs)),
+        objective_reconstructed=obj_rec,
+        objective_lp=lp_obj_reconstructed_units,
+        objective_gap=obj_gap,
+        raw_lp_min_var=raw_min_var,
+        raw_lp_max_eq_err=raw_eq_err,
+        raw_lp_max_ub_viol=raw_ub_viol,
+    )
+
+
+# ============================================================================
+# HiGHS Wrapper, Pricing Audit, Phase-I/II Column Generation & Lexicographic LP
+# ============================================================================
+
+
+def flow_unit_scale(x0: np.ndarray) -> float:
+    """Scale monetary decision variables to O(1) for numerical conditioning."""
+    return 1.0e6 if float(np.max(np.abs(x0), initial=0.0)) > 1.0e5 else 1.0
+
+
+def run_linprog_highs(
+    *,
+    c: np.ndarray,
+    A_ub: csr_matrix | csc_matrix | None,
+    b_ub: np.ndarray | None,
+    A_eq: csr_matrix | csc_matrix | None,
+    b_eq: np.ndarray | None,
+    bounds: Sequence[tuple[float | None, float | None]],
+    prefer_ipm: bool = True,
+) -> Any:
+    """Solve LP with HiGHS, explicitly validating fixed-variable and inconsistent-bound edge cases."""
+    c_arr = np.asarray(c, dtype=np.float64).reshape(-1)
+    n_full = c_arr.size
+
+    # Reject inconsistent bounds (lo > hi) immediately
+    for lo, hi in bounds:
+        if lo is not None and hi is not None and float(lo) > float(hi) + 1.0e-12:
+            return OptimizeResult(
+                success=False, status=2, message="Inconsistent variable bounds (lo > hi).",
+                x=None, fun=None, eqlin=None, ineqlin=None, lower=None, upper=None,
+                full_lower_marginals=None,
+            )
+
+    # Check if ALL variables are fixed (including the all-zero special case)
+    all_fixed = n_full == 0 or all(
+        lo is not None and hi is not None and abs(float(hi) - float(lo)) == 0.0
+        for lo, hi in bounds
+    )
+    if all_fixed:
+        x_fixed = np.array([float(lo) for lo, _ in bounds], dtype=np.float64) if n_full else np.zeros(0, dtype=np.float64)
+        feas = bool(np.all(np.isfinite(x_fixed)) and np.all(np.isfinite(c_arr)))
+        if feas and A_eq is not None and b_eq is not None and b_eq.size > 0:
+            b_eq_a = np.asarray(b_eq, dtype=np.float64).reshape(-1)
+            eq_res = np.abs(np.asarray(A_eq.dot(x_fixed), dtype=np.float64).reshape(-1) - b_eq_a)
+            eq_tol = 1.0e-8 + 1.0e-9 * np.maximum(1.0, np.abs(b_eq_a))
+            if not bool(np.all(np.isfinite(eq_res)) and np.all(eq_res <= eq_tol)):
+                feas = False
+        if feas and A_ub is not None and b_ub is not None and b_ub.size > 0:
+            b_ub_a = np.asarray(b_ub, dtype=np.float64).reshape(-1)
+            ub_res = np.asarray(A_ub.dot(x_fixed), dtype=np.float64).reshape(-1) - b_ub_a
+            ub_tol = 1.0e-8 + 1.0e-9 * np.maximum(1.0, np.abs(b_ub_a))
+            if not bool(np.all(np.isfinite(ub_res)) and np.all(ub_res <= ub_tol)):
+                feas = False
+        if not feas:
+            return OptimizeResult(
+                success=False, status=2, message="All variables fixed; original constraints infeasible.",
+                x=None, fun=None, eqlin=None, ineqlin=None, lower=None, upper=None,
+                full_lower_marginals=None,
+            )
+        return OptimizeResult(
+            success=True, status=0, message="All variables fixed and constraints satisfied.",
+            x=x_fixed, fun=float(np.dot(c_arr, x_fixed)), eqlin=None, ineqlin=None,
+            lower=None, upper=None, full_lower_marginals=None,
+        )
+
+    keep_idx = np.fromiter(
+        (i for i, (lo, hi) in enumerate(bounds) if not (lo == 0.0 and hi == 0.0)),
+        dtype=np.int64,
+    )
+
+    c_r = c_arr[keep_idx]
+    bnds_r = [bounds[int(i)] for i in keep_idx.tolist()]
+    A_ub_r = A_ub.tocsc()[:, keep_idx].tocsr() if A_ub is not None else None
+    A_eq_r = A_eq.tocsc()[:, keep_idx].tocsr() if A_eq is not None else None
+
+    if prefer_ipm:
+        res = linprog(
+            c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+            method="highs-ipm",
+            options={
+                "presolve": True,
+                "ipm_optimality_tolerance": 1.0e-10,
+                "primal_feasibility_tolerance": 1.0e-9,
+                "dual_feasibility_tolerance": 1.0e-9,
+            },
+        )
+        if not res.success and int(res.status) != 2:
+            res = linprog(
+                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                method="highs-ipm",
+                options={
+                    "presolve": False,
+                    "ipm_optimality_tolerance": 1.0e-10,
+                    "primal_feasibility_tolerance": 1.0e-9,
+                    "dual_feasibility_tolerance": 1.0e-9,
+                },
+            )
+        if not res.success and int(res.status) != 2:
+            res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs")
+    else:
+        res = linprog(c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r, method="highs")
+
+    if res.success and res.x is not None:
+        full_x = np.zeros(n_full, dtype=np.float64)
+        full_x[keep_idx] = np.asarray(res.x, dtype=np.float64)
+        res.x = full_x
+        keep_mask = np.zeros(n_full, dtype=bool)
+        keep_mask[keep_idx] = True
+        res.active_var_mask = keep_mask
+        if hasattr(res, "lower") and res.lower is not None and res.lower.marginals is not None:
+            full_lm = np.zeros(n_full, dtype=np.float64)
+            full_lm[keep_idx] = np.asarray(res.lower.marginals, dtype=np.float64)
+            res.full_lower_marginals = full_lm
+        else:
+            res.full_lower_marginals = None
+        if hasattr(res, "upper") and res.upper is not None and res.upper.marginals is not None:
+            full_um = np.zeros(n_full, dtype=np.float64)
+            full_um[keep_idx] = np.asarray(res.upper.marginals, dtype=np.float64)
+            res.full_upper_marginals = full_um
+        else:
+            res.full_upper_marginals = None
+    return res
+
+
+def reconstruct_highs_dual_audit(
+    *,
+    c: np.ndarray,
+    A_eq: csr_matrix | csc_matrix | None,
+    b_eq: np.ndarray | None,
+    A_ub: csr_matrix | csc_matrix | None,
+    b_ub: np.ndarray | None,
+    bounds: Sequence[tuple[float | None, float | None]],
+    res: Any,
+) -> tuple[float, float, float]:
+    """Reconstruct restricted-master dual objective ``D_K``, primal-dual gap, and dual-feasibility error.
+
+    For ``min c^T x`` subject to ``A_eq x = b_eq``, ``A_ub x <= b_ub``, ``l <= x <= u``,
+    SciPy HiGHS returns marginals ``y_eq``, ``y_ub <= 0``, ``s_L >= 0``, ``s_U <= 0`` satisfying
+    stationarity ``c_k = (A_eq^T y_eq + A_ub^T y_ub + s_L + s_U)_k`` on all non-eliminated
+    variables, with dual objective:
+    ``D_K = y_eq^T b_eq + y_ub^T b_ub + sum_{l_k finite} l_k s_{L,k} + sum_{u_k finite} u_k s_{U,k}``.
+
+    These establish numerical optimality bounds subject to HiGHS solver tolerances
+    (not exact rational-arithmetic certificates).
+    """
+    if not (
+        getattr(res, "success", False)
+        and getattr(res, "fun", None) is not None
+        and getattr(res, "full_lower_marginals", None) is not None
+        and getattr(res, "full_upper_marginals", None) is not None
+    ):
+        return math.nan, math.nan, math.nan
+
+    c_arr = np.asarray(c, dtype=np.float64).reshape(-1)
+    n_full = c_arr.size
+    keep_mask = getattr(res, "active_var_mask", None)
+    if keep_mask is None:
+        keep_mask = np.array(
+            [not (lo == 0.0 and hi == 0.0) for lo, hi in bounds], dtype=bool,
+        )
+    sL = np.asarray(res.full_lower_marginals, dtype=np.float64).reshape(-1)
+    sU = np.asarray(res.full_upper_marginals, dtype=np.float64).reshape(-1)
+
+    dual_obj = 0.0
+    grad = np.zeros(n_full, dtype=np.float64)
+    sign_viol = 0.0
+
+    if A_eq is not None and b_eq is not None and b_eq.size > 0:
+        if getattr(res, "eqlin", None) is None or res.eqlin.marginals is None:
+            return math.nan, math.nan, math.nan
+        yeq = np.asarray(res.eqlin.marginals, dtype=np.float64).reshape(-1)
+        beq = np.asarray(b_eq, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(yeq)):
+            return math.nan, math.nan, math.nan
+        dual_obj += float(np.dot(yeq, beq))
+        grad += np.asarray(A_eq.T.dot(yeq), dtype=np.float64).reshape(-1)
+
+    if A_ub is not None and b_ub is not None and b_ub.size > 0:
+        if getattr(res, "ineqlin", None) is None or res.ineqlin.marginals is None:
+            return math.nan, math.nan, math.nan
+        yub = np.asarray(res.ineqlin.marginals, dtype=np.float64).reshape(-1)
+        bub = np.asarray(b_ub, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(yub)):
+            return math.nan, math.nan, math.nan
+        dual_obj += float(np.dot(yub, bub))
+        grad += np.asarray(A_ub.T.dot(yub), dtype=np.float64).reshape(-1)
+        sign_viol = max(sign_viol, float(np.max(np.maximum(0.0, yub), initial=0.0)))
+
+    for k in np.flatnonzero(keep_mask).tolist():
+        lo, hi = bounds[k]
+        if lo is not None and math.isfinite(float(lo)):
+            dual_obj += float(lo) * float(sL[k])
+            sign_viol = max(sign_viol, float(max(0.0, -sL[k])))
+        else:
+            sign_viol = max(sign_viol, abs(float(sL[k])))
+        if hi is not None and math.isfinite(float(hi)):
+            dual_obj += float(hi) * float(sU[k])
+            sign_viol = max(sign_viol, float(max(0.0, sU[k])))
+        else:
+            sign_viol = max(sign_viol, abs(float(sU[k])))
+
+    if np.any(keep_mask):
+        stat_err = float(np.max(np.abs(c_arr[keep_mask] - (grad[keep_mask] + sL[keep_mask] + sU[keep_mask]))))
+    else:
+        stat_err = 0.0
+    dual_feas_err = max(stat_err, sign_viol)
+    primal_dual_gap = abs(float(res.fun) - dual_obj)
+    return dual_obj, primal_dual_gap, dual_feas_err
+
+
+def _min_local_dual_ab(
+    nu_v: float,
+    dh_v: float,
+    dists: np.ndarray,
+    neg_rc: np.ndarray,
+) -> tuple[float, float]:
+    """Solve exact 2-variable cell dual: ``min_{a,b >= 0} (nu*a + dh*b)`` s.t. ``a + b*d_o >= neg_rc_o``.
+
+    Uses the exact upper concave envelope of ``(d_o, neg_rc_o)`` evaluated at
+    ``d* = dh / nu`` with an explicit feasibility safety check guaranteeing
+    ``a + b * dists >= neg_rc`` for every peer option ``o``.
+    """
+    if dists.size == 0 or float(np.max(neg_rc)) <= 0.0:
+        return 0.0, 0.0
+    d_star = dh_v / max(nu_v, 1.0e-15)
+    pts = [(0.0, 0.0)] + sorted(zip(dists.tolist(), neg_rc.tolist(), strict=True))
+    hull: list[tuple[float, float]] = []
+    for x, y in pts:
+        while hull and hull[-1][1] <= y and abs(hull[-1][0] - x) < 1.0e-15:
+            hull.pop()
+        if hull and abs(hull[-1][0] - x) < 1.0e-15:
+            continue
+        while len(hull) >= 2:
+            x1, y1 = hull[-2]
+            x2, y2 = hull[-1]
+            if (y2 - y1) * (x - x2) <= (y - y2) * (x2 - x1):
+                hull.pop()
+            else:
+                break
+        hull.append((x, y))
+    mono: list[tuple[float, float]] = [hull[0]]
+    for x, y in hull[1:]:
+        if y > mono[-1][1] + 1.0e-15:
+            mono.append((x, y))
+    if d_star >= mono[-1][0]:
+        a_opt, b_opt = float(mono[-1][1]), 0.0
+    else:
+        a_opt, b_opt = float(np.max(neg_rc)), 0.0
+        for idx in range(len(mono) - 1):
+            x1, y1 = mono[idx]
+            x2, y2 = mono[idx + 1]
+            if x1 <= d_star <= x2:
+                b_opt = (y2 - y1) / max(x2 - x1, 1.0e-15)
+                a_opt = max(0.0, y1 - b_opt * x1)
+                break
+    viol = float(np.max(neg_rc - (a_opt + b_opt * dists)))
+    if viol > 0.0:
+        a_opt += viol
+    return max(0.0, a_opt), max(0.0, b_opt)
+
+
+def _get_cell_peer_mats(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    j: int,
+    opts_j_t: tuple[PeerRecipeOption, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Return cached vectorized ``(dB_mat, dist_arr, direct_pr_delta)`` for cell ``j``."""
+    cached = ctx._peer_mat_cache.get(j)
+    if cached is not None:
+        return cached
+    dB_mat = np.column_stack([o.db_col for o in opts_j_t])
+    dist_arr = np.array([o.recipe_l1_dist for o in opts_j_t], dtype=np.float64)
+    if ctx.comove_direct_intensities:
+        base_pr = model.pressure_intensities[:, j : j + 1]
+        direct_delta: np.ndarray | None = np.column_stack([o.pressure_intensities for o in opts_j_t]) - base_pr
+    else:
+        direct_delta = None
+    out = (dB_mat, dist_arr, direct_delta)
+    ctx._peer_mat_cache[j] = out
+    return out
+
+
+def _evaluate_rcot_pricing_audit(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    env: RcotEnvelope,
+    spec: RcotLPProblemSpec,
+    *,
+    res: Any,
+    recon_x1: np.ndarray | None,
+    phase1_mode: bool,
+    pr_row_scales: np.ndarray,
+    eq_meta: Sequence[tuple[str, int, int, float]],
+    ub_meta: Sequence[tuple[str, int, int, float]],
+    lazy_cut_cells: Sequence[int],
+    lazy_zero_cells: Sequence[int],
+    frozen_idx: np.ndarray,
+    row_prod: np.ndarray,
+    chi_all: np.ndarray,
+    x0_prod: np.ndarray,
+    cols_by_prod: Sequence[np.ndarray],
+    bounds: Sequence[tuple[float | None, float | None]] | None = None,
+    idx_pp: int = 0,
+    idx_lam: int = 0,
+    has_lam_var: bool = False,
+    hp_p: np.ndarray | None = None,
+    hm_p: np.ndarray | None = None,
+    S_scale: float = 1.0,
+    B_tilde: float = 0.0,
+    rm_dual_base: float = math.nan,
+    compute_lagrangian_bound: bool = False,
+    lagrangian_iters: int = 5,
+    tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
+) -> tuple[
+    float,
+    float,
+    int,
+    float,
+    float,
+    list[tuple[float, float, int, int]],
+    list[tuple[float, float, int, int]],
+]:
+    """Fail-closed active-peer dual check + full-library reduced-cost & exact Lagrangian dual bound.
+
+    Scans ALL eligible peer options across BOTH inactive cells AND omitted peers of
+    already-active cells (enabling true Dantzig-Wolfe peer-level column generation).
+    When ``compute_lagrangian_bound=True`` and ``rm_dual_base`` is finite, also
+    computes an exact LP weak-duality omitted-cell Lagrangian dual lower bound
+    over the entire full peer library even when ``H_rec`` is slack.
+    """
+    n = model.x0.size
+    k_act = ctx.active_cols.size
+    m_peer = len(ctx.flat_peers)
+    pi_all = -np.asarray(res.eqlin.marginals, dtype=np.float64)
+    mu_all = np.maximum(0.0, -np.asarray(res.ineqlin.marginals, dtype=np.float64))
+    lm_xi = np.asarray(res.full_lower_marginals[:m_peer], dtype=np.float64)
+
+    n_pr = model.pressure_intensities.shape[0]
+    p_vec = np.zeros(n, dtype=np.float64)
+    pr_dual_weights = np.zeros(n_pr, dtype=np.float64)
+    if (not phase1_mode) and spec.objective == "min_pressure":
+        p_i = spec.objective_pressure_idx
+        pr_dual_weights[p_i] += 1.0 / pr_row_scales[p_i]
+        p_vec += model.pressure_intensities[p_i, :] / pr_row_scales[p_i]
+        if spec.secondary_pressure_idx is not None and spec.augmecon_eps > 0.0:
+            s_i = spec.secondary_pressure_idx
+            pr_dual_weights[s_i] += spec.augmecon_eps / pr_row_scales[s_i]
+            p_vec += spec.augmecon_eps * (model.pressure_intensities[s_i, :] / pr_row_scales[s_i])
+
+    for tag, r0, r1, rsc in eq_meta:
+        pi_blk = pi_all[r0:r1]
+        if tag == "target":
+            p_vec += np.asarray(spec.target_matrix.T.dot(pi_blk), dtype=np.float64).reshape(-1)
+        elif tag == "frozen":
+            p_vec[frozen_idx] += pi_blk
+        elif tag == "x_lazy_zero":
+            p_vec[np.asarray(lazy_zero_cells, dtype=np.int64)] += pi_blk
+        elif tag.startswith("pr_eq_"):
+            p_i = int(tag.split("_")[2])
+            pr_dual_weights[p_i] += float(pi_blk[0]) / rsc
+            p_vec += (float(pi_blk[0]) / rsc) * model.pressure_intensities[p_i, :]
+        elif tag == "x_act_def":
+            p_vec[ctx.active_cols] -= pi_blk
+
+    mu_rec = 0.0
+    mu_adopt = np.zeros(k_act, dtype=np.float64)
+    mu_dhist = np.zeros(k_act, dtype=np.float64)
+    for tag, r0, r1, rsc in ub_meta:
+        mu_blk = mu_all[r0:r1]
+        if tag == "x_act_nn":
+            p_vec[ctx.active_cols] -= mu_blk
+        elif tag == "x_lazy_nn":
+            p_vec[np.asarray(lazy_cut_cells, dtype=np.int64)] -= mu_blk
+        elif tag == "adopt_nu":
+            mu_adopt = mu_blk
+        elif tag == "local_dhist":
+            mu_dhist = mu_blk
+        elif tag == "H_rec":
+            mu_rec = float(mu_blk[0])
+        elif tag == "sign_guard" and spec.sign_guard_matrix is not None:
+            p_vec -= np.asarray(spec.sign_guard_matrix.T.dot(mu_blk), dtype=np.float64).reshape(-1)
+        elif tag.startswith("pr_ub_"):
+            p_i = int(tag.split("_")[2])
+            pr_dual_weights[p_i] += float(mu_blk[0]) / rsc
+            p_vec += (float(mu_blk[0]) / rsc) * model.pressure_intensities[p_i, :]
+
+    w_adj, w0_ok, _ = solve_leontief_sparse(model.A0, p_vec, transpose=True, tol=1.0e-11)
+    if not w0_ok:
+        return math.inf, math.nan, -1, math.nan, math.nan, [], []
+
+    # Active-peer reduced-cost identity check (vectorized per active cell)
+    max_act_dual_err = 0.0
+    eta_act = 0.0
+    for a_pos, items in _group_flat_peers_by_apos(ctx.flat_peers).items():
+        uw = np.asarray(ctx.U_lift_mats[a_pos].T.dot(w_adj), dtype=np.float64).reshape(-1)
+        cj = int(ctx.active_cols[a_pos])
+        base_pr = model.pressure_intensities[:, cj]
+        ma = float(mu_adopt[a_pos])
+        md = float(mu_dhist[a_pos])
+        for o_i, opt in items:
+            rc_direct = (
+                float(np.dot(pr_dual_weights, opt.pressure_intensities - base_pr))
+                if ctx.comove_direct_intensities
+                else 0.0
+            )
+            rc_f = (
+                float(np.dot(uw, opt.db_col))
+                + rc_direct
+                + mu_rec * opt.recipe_l1_dist
+                + ma
+                + md * opt.recipe_l1_dist
+            )
+            max_act_dual_err = max(max_act_dual_err, abs(rc_f - float(lm_xi[o_i])))
+            if rc_f < 0.0 and opt.recipe_l1_dist > 1.0e-12:
+                eta_act = max(eta_act, (-rc_f) / opt.recipe_l1_dist)
+
+    if max_act_dual_err > tols.pricing_dual_check_tol:
+        return max_act_dual_err, math.nan, -1, math.nan, math.nan, [], []
+
+    col_to_apos: dict[int, int] = {int(c): i for i, c in enumerate(ctx.active_cols.tolist())}
+    active_pair_set = {(int(o.col_j), int(o.peer_col)) for o in ctx.flat_peers}
+    n_prod = cast(tuple[int, int], model.R.shape)[0]
+
+    # Populate peer caches once across all eligible cells
+    eligible_cells: list[int] = []
+    for j in range(n):
+        pid = int(row_prod[j])
+        if model.excluded_recipe_prod_mask[pid] or env.delta_hist[j] <= 1.0e-12 or model.x0[j] <= 1.0e-12:
+            continue
+        opts_j_t = ctx._peer_cache.get(j)
+        if opts_j_t is None:
+            opts_j_list = eligible_peer_recipes_for_column(
+                j, candidate_peer_cols=cols_by_prod[pid],
+                B0=model.B0, chi_all=chi_all, x0=model.x0, x0_prod_total=float(x0_prod[pid]),
+                cell_labels=model.cell_labels, pressure_intensities=model.pressure_intensities,
+                peer_mode=ctx.peer_mode, min_peer_output=ctx.min_peer_output,
+                min_peer_global_share=ctx.min_peer_global_share,
+                min_nonzero_inputs=ctx.min_nonzero_inputs, max_peers=ctx.max_peers,
+                comove_direct_intensities=ctx.comove_direct_intensities,
+            )
+            opts_j_t = tuple(opts_j_list)
+            ctx._peer_cache[j] = opts_j_t
+        if opts_j_t:
+            eligible_cells.append(j)
+            _get_cell_peer_mats(model, ctx, j, opts_j_t)
+
+    def _compute_fb(w_v: np.ndarray) -> np.ndarray:
+        fb_v = np.zeros(n_prod, dtype=np.float64)
+        for mp, (fb_r, fb_wt) in enumerate(ctx.fallback_shares):
+            if fb_r.size:
+                fb_v[mp] = float(np.dot(w_v[fb_r], fb_wt))
+        return fb_v
+
+    def _cell_uw(j: int, w_v: np.ndarray, fb_v: np.ndarray) -> np.ndarray:
+        uw_j = fb_v.copy()
+        lp_i, rp_i = int(ctx.S0_csc.indptr[j]), int(ctx.S0_csc.indptr[j + 1])
+        if rp_i > lp_i:
+            s_rows = ctx.S0_csc.indices[lp_i:rp_i]
+            s_vals = ctx.S0_csc.data[lp_i:rp_i]
+            s_prods = row_prod[s_rows]
+            uw_j[np.unique(s_prods)] = 0.0
+            np.add.at(uw_j, s_prods, w_v[s_rows] * s_vals)
+        return uw_j
+
+    # Round-0 scan at w_adj: exact reduced costs across ALL omitted peers of BOTH active and inactive cells!
+    fb_w0 = _compute_fb(w_adj)
+    candidates: list[tuple[float, float, int, int]] = []
+    eta_candidates: list[tuple[float, float, int, int]] = []
+    min_rc_global = 0.0
+    eta_omit = 0.0
+    neg_cell_count = 0
+
+    alpha_base = np.zeros(n, dtype=np.float64)
+    beta_base = np.zeros(n, dtype=np.float64)
+    if k_act > 0:
+        alpha_base[ctx.active_cols] = mu_adopt
+        beta_base[ctx.active_cols] = mu_dhist
+
+    alpha_ex = np.zeros(n, dtype=np.float64)
+    beta_ex = np.zeros(n, dtype=np.float64)
+
+    for j in eligible_cells:
+        opts_j_t = ctx._peer_cache[j]
+        dB_j, dists_j, direct_j = ctx._peer_mat_cache[j]
+        uw_j = _cell_uw(j, w_adj, fb_w0)
+        rc_j = uw_j @ dB_j + mu_rec * dists_j + alpha_base[j] + beta_base[j] * dists_j
+        if direct_j is not None:
+            rc_j = rc_j + (pr_dual_weights @ direct_j)
+
+        best_rc_j = 0.0
+        best_eta_j = 0.0
+        best_omit_rc = 0.0
+        best_omit_oi = -1
+        best_eta_oi = -1
+        is_act_col = j in col_to_apos
+        for oi, opt_o in enumerate(opts_j_t):
+            r_val = float(rc_j[oi])
+            if is_act_col and (j, int(opt_o.peer_col)) in active_pair_set:
+                continue
+            if r_val < 0.0:
+                eta_o = (-r_val) / max(float(dists_j[oi]), 1.0e-12)
+                if eta_o > best_eta_j:
+                    best_eta_j = eta_o
+                    best_eta_oi = oi
+                if r_val < best_omit_rc:
+                    best_omit_rc = r_val
+                    best_omit_oi = oi
+            best_rc_j = min(best_rc_j, r_val)
+
+        min_rc_global = min(min_rc_global, best_rc_j)
+        eta_omit = max(eta_omit, best_eta_j)
+        neg_need = np.maximum(0.0, -rc_j)
+        if float(np.max(neg_need)) > 1.0e-12:
+            a_j, b_j = _min_local_dual_ab(spec.nu, float(env.delta_hist[j]), dists_j, neg_need)
+            alpha_ex[j] = a_j
+            beta_ex[j] = b_j
+        else:
+            a_j, b_j = 0.0, 0.0
+
+        if best_omit_rc < -tols.pricing_rc_tol and best_omit_oi >= 0:
+            neg_cell_count += 1
+            x_scale = max(float(recon_x1[j]) if recon_x1 is not None else 0.0, float(model.x0[j]))
+            prio = (spec.nu * a_j + float(env.delta_hist[j]) * b_j) * x_scale
+            if prio <= 0.0:
+                cap_frac = min(spec.nu, float(env.delta_hist[j]) / max(float(dists_j[best_omit_oi]), 1.0e-12))
+                prio = (-best_omit_rc) * cap_frac * x_scale
+            candidates.append((prio, best_omit_rc, j, int(opts_j_t[best_omit_oi].peer_col)))
+        if best_eta_j > 0.0 and best_eta_oi >= 0:
+            eta_candidates.append((best_eta_j, best_omit_rc, j, int(opts_j_t[best_eta_oi].peer_col)))
+
+    eta_total_r0 = max(eta_act, eta_omit)
+
+    # Exact omitted-cell Lagrangian weak-duality lower bound over ALL eligible cells & peers!
+    lagrangian_dual_obj = math.nan
+    scalarized_press = (
+        (not phase1_mode)
+        and spec.objective == "min_pressure"
+        and spec.secondary_pressure_idx is not None
+        and spec.augmecon_eps > 0.0
+    )
+    can_run_lagrangian = (
+        compute_lagrangian_bound
+        and (not scalarized_press)
+        and math.isfinite(rm_dual_base)
+        and bounds is not None
+        and getattr(res, "full_lower_marginals", None) is not None
+        and getattr(res, "full_upper_marginals", None) is not None
+        and lagrangian_iters >= 1
+        and float(np.max(alpha_ex)) + float(np.max(beta_ex)) > 1.0e-15
+    )
+    if can_run_lagrangian and bounds is not None:
+        p_idx_loc = np.flatnonzero(ctx.primary_product_mask)
+        s_idx_loc = np.flatnonzero(~ctx.primary_product_mask)
+        n_p_loc = p_idx_loc.size
+        n_s_loc = s_idx_loc.size
+        n_fd_vars = 2 * n_p_loc + 2 * n_s_loc
+        fd_end = idx_pp + n_fd_vars
+        sL_fd = np.asarray(res.full_lower_marginals[idx_pp:fd_end], dtype=np.float64)
+        sU_fd = np.asarray(res.full_upper_marginals[idx_pp:fd_end], dtype=np.float64)
+        s_base_fd = sL_fd + sU_fd
+        fd_bounds = bounds[idx_pp:fd_end]
+        keep_fd = np.array([not (lo == 0.0 and hi == 0.0) for lo, hi in fd_bounds], dtype=bool)
+        fin_u = np.array([
+            (not (lo == 0.0 and hi == 0.0)) and (hi is not None) and math.isfinite(float(hi))
+            for lo, hi in fd_bounds
+        ], dtype=bool)
+        inf_u = keep_fd & (~fin_u)
+        u_fin = np.array([
+            float(hi) if (fin_u[i] and hi is not None) else 0.0
+            for i, (_, hi) in enumerate(fd_bounds)
+        ], dtype=np.float64)
+        D_p_loc = model.D_fin[:, p_idx_loc]
+        D_s_loc = model.D_fin[:, s_idx_loc]
+        sL_lam = float(res.full_lower_marginals[idx_lam]) if has_lam_var else 0.0
+        lam_coeff_fd = (
+            np.concatenate([hp_p, hm_p, np.zeros(2 * n_s_loc, dtype=np.float64)])
+            if (has_lam_var and hp_p is not None and hm_p is not None)
+            else np.zeros(n_fd_vars, dtype=np.float64)
+        )
+
+        best_D_lag = -math.inf
+        p_prev = p_vec.copy()
+        w_cur = w_adj.copy()
+        a_ex_cur = alpha_ex.copy()
+        b_ex_cur = beta_ex.copy()
+        # Run fixed-point iterations updating omitted-cell local multipliers
+        for _it in range(lagrangian_iters):
+            a_eval = a_ex_cur.copy()
+            b_eval = b_ex_cur.copy()
+            p_next = p_vec - spec.nu * a_eval - env.delta_hist * b_eval
+            # Incremental adjoint solve dw = (I - A0^T)^{-1} (p_next - p_prev) converges fast
+            dp = p_next - p_prev
+            if float(np.max(np.abs(dp), initial=0.0)) > 1.0e-15:
+                dw_step, step_ok, _ = solve_leontief_sparse(model.A0, dp, transpose=True, tol=1.0e-11)
+                if not step_ok or not np.all(np.isfinite(dw_step)):
+                    break
+                w_cur = w_cur + dw_step
+                p_prev = p_next
+            # Verify residual of (I - A0^T) w_cur == p_prev before trusting this dual iterate!
+            res_w = w_cur - np.asarray(model.A0.T.dot(w_cur), dtype=np.float64).reshape(-1) - p_prev
+            w_scale = max(1.0, float(np.max(np.abs(p_prev), initial=1.0)), float(np.max(np.abs(w_cur), initial=1.0)))
+            if float(np.max(np.abs(res_w), initial=0.0)) > 1.0e-8 * w_scale:
+                w_cur, full_ok, _ = solve_leontief_sparse(model.A0, p_prev, transpose=True, tol=1.0e-11)
+                if not full_ok or not np.all(np.isfinite(w_cur)):
+                    break
+
+            fb_c = _compute_fb(w_cur)
+            eta_res = 0.0
+            a_next = np.zeros(n, dtype=np.float64)
+            b_next = np.zeros(n, dtype=np.float64)
+            for j in eligible_cells:
+                dB_j, dists_j, direct_j = ctx._peer_mat_cache[j]
+                uw_j = _cell_uw(j, w_cur, fb_c)
+                rc_after_base = uw_j @ dB_j + mu_rec * dists_j + alpha_base[j] + beta_base[j] * dists_j
+                if direct_j is not None:
+                    rc_after_base = rc_after_base + (pr_dual_weights @ direct_j)
+                rc_cur = rc_after_base + a_eval[j] + b_eval[j] * dists_j
+                neg_cur = np.maximum(0.0, -rc_cur)
+                if float(np.max(neg_cur)) > 1.0e-13:
+                    eta_res = max(eta_res, float(np.max(neg_cur / np.maximum(dists_j, 1.0e-12))))
+                neg_need = np.maximum(0.0, -rc_after_base)
+                if float(np.max(neg_need)) > 1.0e-13:
+                    a_j, b_j = _min_local_dual_ab(spec.nu, float(env.delta_hist[j]), dists_j, neg_need)
+                    a_next[j] = a_j
+                    b_next[j] = b_j
+
+            # Exact shift in final-demand variable reduced costs from dw = w_cur - w_adj
+            dw_tot = w_cur - w_adj
+            d_p_v = np.asarray(D_p_loc.T.dot(dw_tot), dtype=np.float64).reshape(-1)
+            d_s_v = np.asarray(D_s_loc.T.dot(dw_tot), dtype=np.float64).reshape(-1)
+            s_new_fd = s_base_fd + np.concatenate([d_p_v, -d_p_v, d_s_v, -d_s_v])
+
+            sU_new_fd = np.where(fin_u, np.minimum(0.0, s_new_fd), 0.0)
+            fd_dD = float(np.sum(u_fin * (sU_new_fd - np.where(fin_u, sU_fd, 0.0))))
+            ex_cost = float(np.sum((spec.nu * a_eval + env.delta_hist * b_eval) * (model.x0 / S_scale)))
+            D_raw = rm_dual_base - ex_cost + fd_dD - eta_res * B_tilde
+
+            if np.any(inf_u):
+                neg_inf = np.where(inf_u, np.maximum(0.0, -s_new_fd), 0.0)
+                if float(np.max(neg_inf)) > 1.0e-12:
+                    if has_lam_var and (not phase1_mode):
+                        # Only primary dF_p^+ vars can have hi=None under min_primary_stretch; check all inf_u have lam_coeff > 0!
+                        if np.all(lam_coeff_fd[neg_inf > 1.0e-12] > 0.0):
+                            d_gamma_lam = float(np.sum(neg_inf * lam_coeff_fd))
+                            theta = 1.0 / (1.0 + max(0.0, d_gamma_lam - max(0.0, sL_lam)))
+                            D_cand = max(0.0, theta * D_raw)
+                        else:
+                            D_cand = -math.inf
+                    else:
+                        D_cand = -math.inf
+                else:
+                    D_cand = max(0.0, D_raw) if (has_lam_var and not phase1_mode) else D_raw
+            else:
+                D_cand = max(0.0, D_raw) if (has_lam_var and not phase1_mode) else D_raw
+
+            if math.isfinite(D_cand) and D_cand > best_D_lag:
+                best_D_lag = D_cand
+
+            a_ex_cur = a_next
+            b_ex_cur = b_next
+            if eta_res <= 1.0e-7:
+                break
+
+        if math.isfinite(best_D_lag):
+            lagrangian_dual_obj = best_D_lag
+
+    candidates.sort(key=lambda t: (-t[0], t[1]))
+    eta_candidates.sort(key=lambda t: (-t[0], t[1]))
+    return (
+        max_act_dual_err,
+        min_rc_global,
+        neg_cell_count,
+        eta_total_r0,
+        lagrangian_dual_obj,
+        candidates,
+        eta_candidates,
+    )
+
+
+def _extract_rcot_dual_summary(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    *,
+    res: Any,
+    eq_meta: Sequence[tuple[str, int, int, float]],
+    ub_meta: Sequence[tuple[str, int, int, float]],
+) -> dict[str, object] | None:
+    """Summarize binding recipe, adoption, demand, and target shadow prices."""
+    if (
+        not hasattr(res, "eqlin") or res.eqlin is None
+        or not hasattr(res, "ineqlin") or res.ineqlin is None
+    ):
+        return None
+    pi_all = -np.asarray(res.eqlin.marginals, dtype=np.float64)
+    mu_all = np.maximum(0.0, -np.asarray(res.ineqlin.marginals, dtype=np.float64))
+    x0_tot = max(1.0e-12, float(np.sum(np.maximum(model.x0, 0.0))))
+    x0_act = model.x0[ctx.active_cols]
+
+    out: dict[str, object] = {
+        "mu_H_rec": 0.0,
+        "adopt_nu_binding_count": 0,
+        "adopt_nu_binding_x0_share": 0.0,
+        "adopt_nu_max_dual": 0.0,
+        "local_dhist_binding_count": 0,
+        "local_dhist_binding_x0_share": 0.0,
+        "local_dhist_max_dual": 0.0,
+        "primary_fd_binding_count": 0,
+        "H_F_primary_binding": False,
+        "H_F_secondary_binding": False,
+        "target_duals_max_abs": 0.0,
+        "target_duals": [],
+    }
+    for tag, r0, r1, _ in eq_meta:
+        if tag == "target":
+            dvals = pi_all[r0:r1]
+            out["target_duals_max_abs"] = float(np.max(np.abs(dvals), initial=0.0))
+            out["target_duals"] = [float(v) for v in dvals[:8]]
+    for tag, r0, r1, _ in ub_meta:
+        mu_blk = mu_all[r0:r1]
+        if tag == "H_rec":
+            out["mu_H_rec"] = float(mu_blk[0])
+        elif tag == "adopt_nu":
+            b_m = mu_blk > 1.0e-7
+            out["adopt_nu_binding_count"] = int(np.sum(b_m))
+            out["adopt_nu_binding_x0_share"] = float(x0_act[b_m].sum()) / x0_tot
+            out["adopt_nu_max_dual"] = float(np.max(mu_blk, initial=0.0))
+        elif tag == "local_dhist":
+            b_m = mu_blk > 1.0e-7
+            out["local_dhist_binding_count"] = int(np.sum(b_m))
+            out["local_dhist_binding_x0_share"] = float(x0_act[b_m].sum()) / x0_tot
+            out["local_dhist_max_dual"] = float(np.max(mu_blk, initial=0.0))
+        elif tag in ("pr_p_lam", "pr_n_lam"):
+            out["primary_fd_binding_count"] = int(out["primary_fd_binding_count"]) + int(np.sum(mu_blk > 1.0e-7))
+        elif tag in ("H_F_p_lam", "H_F_p_cap"):
+            out["H_F_primary_binding"] = bool(float(mu_blk[0]) > 1.0e-7)
+        elif tag == "H_F_s_cap":
+            out["H_F_secondary_binding"] = bool(float(mu_blk[0]) > 1.0e-7)
+    return out
+
+
+def solve_rcot_lp(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    env: RcotEnvelope,
+    spec: RcotLPProblemSpec,
+    *,
+    max_lazy_rounds: int = 8,
+    enable_pricing: bool = False,
+    max_pricing_rounds: int = 20,
+    pricing_batch_size: int = 40,
+    pricing_mode: str = "peer",
+    pricing_gap_abs_tol: float = 0.0,
+    pricing_gap_rel_tol: float = 0.0,
+    max_active_cols: int = 0,
+    lagrangian_dual_iters: int = 5,
+    dual_bound_check_interval: int = 3,
+    tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
+    workers: int = 8,
+) -> tuple[RcotSolveResult, RcotActiveContext]:
+    """Solve one generic RCOT + final-demand LP with lazy cuts, validation, and quantitative Phase-I/II pricing."""
+    t0 = perf_counter()
+    if pricing_mode not in ("peer", "column"):
+        raise ValueError(f"Unknown pricing_mode: {pricing_mode!r}; expected 'peer' or 'column'")
+    S = flow_unit_scale(model.x0)
+    n = model.x0.size
+    n_prod = cast(tuple[int, int], model.R.shape)[0]
+    p_idx = np.flatnonzero(ctx.primary_product_mask)
+    s_idx = np.flatnonzero(~ctx.primary_product_mask)
+    n_p = p_idx.size
+    n_s = s_idx.size
+    frozen_idx = np.flatnonzero(model.frozen_zero_mask)
+    n_fr = frozen_idx.size
+    n_pr = model.pressure_intensities.shape[0]
+    has_lam_var = spec.objective == "min_primary_stretch"
+    A0_csc_cached: csc_matrix | None = None
+
+    if spec.fixed_secondary_fd is not None:
+        fixed_s_arr = np.asarray(spec.fixed_secondary_fd, dtype=np.float64).reshape(-1)
+        if fixed_s_arr.size != n_s:
+            raise ValueError(
+                f"fixed_secondary_fd length ({fixed_s_arr.size}) must equal number of secondary products ({n_s})"
+            )
+    else:
+        fixed_s_arr = None
+
+    cur_ctx = ctx
+    lazy_cut_cells: list[int] = []
+    lazy_cut_W_rows: list[np.ndarray] = []
+    lazy_zero_cells: list[int] = []
+    lazy_zero_W_rows: list[np.ndarray] = []
+    total_lazy_rounds = 0
+    pricing_checked = False
+    pricing_certified = False
+    pricing_dual_err = math.nan
+    pricing_min_rc = math.nan
+    pricing_neg_rc_count = 0
+    pricing_eta_max = math.nan
+    pricing_rounds = 0
+    pricing_added = 0
+    phase1_attempted = False
+    phase1_primal_obj = math.nan
+    phase1_dual_lb = math.nan
+
+    row_prod = model.R.tocsc().indices
+    chi_all = np.sum(model.B0, axis=0)
+    x0_prod = np.asarray(model.R.dot(model.x0), dtype=np.float64).reshape(-1)
+    cols_by_prod = [np.flatnonzero(row_prod == pid) for pid in range(n_prod)]
+
+    def _expand_from_pool(
+        ctx_in: RcotActiveContext,
+        pool_in: Sequence[tuple[float, float, int, int]],
+    ) -> tuple[RcotActiveContext, int]:
+        """Expand ``ctx_in`` from ``pool_in`` respecting ``pricing_mode`` and optional ``max_active_cols`` cap.
+
+        When ``max_active_cols > 0`` and ``pricing_mode == 'peer'``, once
+        ``active_cols.size`` reaches ``max_active_cols``, omitted peer options on
+        already-active columns STILL enter (zero new rows), while new columns are
+        capped.  The full-library Lagrangian dual bound ALWAYS audits all cells.
+        """
+        if not pool_in:
+            return ctx_in, 0
+        if pricing_mode == "peer":
+            if max_active_cols > 0:
+                act_set = {int(c) for c in ctx_in.active_cols.tolist()}
+                new_col_budget = max(0, int(max_active_cols) - len(act_set))
+                chosen_pairs: list[tuple[int, int]] = []
+                added_new_cols: set[int] = set()
+                for item in pool_in:
+                    cj_i, pc_i = int(item[2]), int(item[3])
+                    if cj_i in act_set or cj_i in added_new_cols:
+                        chosen_pairs.append((cj_i, pc_i))
+                    elif len(added_new_cols) < new_col_budget:
+                        added_new_cols.add(cj_i)
+                        chosen_pairs.append((cj_i, pc_i))
+                    if len(chosen_pairs) >= pricing_batch_size:
+                        break
+            else:
+                chosen_pairs = [(int(c[2]), int(c[3])) for c in pool_in[:pricing_batch_size]]
+            if not chosen_pairs:
+                return ctx_in, 0
+            m_prev = len(ctx_in.flat_peers)
+            ctx_out = expand_rcot_active_peers(model, ctx_in, chosen_pairs, workers=workers)
+            return ctx_out, max(0, len(ctx_out.flat_peers) - m_prev)
+
+        # Legacy column-level expansion
+        act_set = {int(c) for c in ctx_in.active_cols.tolist()}
+        cap_new = (
+            max(0, int(max_active_cols) - len(act_set))
+            if max_active_cols > 0
+            else pricing_batch_size
+        )
+        limit = min(pricing_batch_size, cap_new)
+        if limit <= 0:
+            return ctx_in, 0
+        enter_cols: list[int] = []
+        seen_new: set[int] = set()
+        for item in pool_in:
+            cj_i = int(item[2])
+            if cj_i not in act_set and cj_i not in seen_new:
+                seen_new.add(cj_i)
+                enter_cols.append(cj_i)
+                if len(enter_cols) >= limit:
+                    break
+        if not enter_cols:
+            return ctx_in, 0
+        ctx_out = expand_rcot_active_context(model, ctx_in, enter_cols, workers=workers)
+        return ctx_out, len(enter_cols)
+
+    while True:
+        k_act = cur_ctx.active_cols.size
+        m_peer = len(cur_ctx.flat_peers)
+        use_rec = bool(spec.allow_recipes and m_peer > 0 and spec.recipe_lambda > 0.0)
+        m_eff = m_peer if use_rec else 0
+        k_aux = k_act if use_rec else 0
+        idx_x = m_eff
+        idx_pp = idx_x + k_aux
+        idx_pn = idx_pp + n_p
+        idx_sp = idx_pn + n_p
+        idx_sn = idx_sp + n_s
+        n_vars = idx_sn + n_s + (1 if has_lam_var else 0)
+        idx_lam = n_vars - 1
+        B_tilde = float(spec.recipe_lambda) * (env.H_rec_all / S) if use_rec else 0.0
+
+        def _row_block(
+            M_xi: np.ndarray | csr_matrix | None,
+            M_p: np.ndarray,
+            M_s: np.ndarray,
+            M_x: csr_matrix | None = None,
+            *,
+            _use_rec: bool = use_rec,
+            _m_eff: int = m_eff,
+            _k_aux: int = k_aux,
+        ) -> csr_matrix:
+            n_rows = int(M_p.shape[0])
+            parts: list[csr_matrix] = []
+            if _use_rec:
+                parts.append(csr_matrix((n_rows, _m_eff)) if M_xi is None else csr_matrix(M_xi))
+                parts.append(csr_matrix((n_rows, _k_aux)) if M_x is None else M_x)
+            parts.extend([csr_matrix(M_p), csr_matrix(-M_p), csr_matrix(M_s), csr_matrix(-M_s)])
+            if has_lam_var:
+                parts.append(csr_matrix((n_rows, 1)))
+            return hstack(parts, format="csr")
+
+        eq_blocks: list[csr_matrix] = []
+        eq_rhs: list[np.ndarray] = []
+        eq_meta: list[tuple[str, int, int, float]] = []
+        eq_cursor = 0
+
+        # 1. Target equality rows: C dx = target_rhs
+        M_t_xi, M_t_p, M_t_s = _project_matrix_on_context(model, cur_ctx, spec.W_targets, use_rec=use_rec)
+        rhs_t = np.asarray(spec.target_rhs, dtype=np.float64) / S
+        eq_blocks.append(_row_block(M_t_xi, M_t_p, M_t_s))
+        eq_rhs.append(rhs_t)
+        eq_meta.append(("target", eq_cursor, eq_cursor + rhs_t.size, 1.0))
+        eq_cursor += rhs_t.size
+
+        # 2. Frozen zero-output cells: x_{1,i} = 0 on frozen_zero_mask
+        if n_fr > 0:
+            eq_blocks.append(_row_block(cur_ctx.M_frozen_xi if use_rec else None, cur_ctx.M_frozen_p, cur_ctx.M_frozen_s))
+            eq_rhs.append(-model.x0[frozen_idx] / S)
+            eq_meta.append(("frozen", eq_cursor, eq_cursor + n_fr, 1.0))
+            eq_cursor += n_fr
+
+        # 2b. Lazy equality cuts enforcing x_{1,i} = 0 on baseline-inactive cells when allow_inactive_activation=False
+        if lazy_zero_cells:
+            W_lz = np.column_stack(lazy_zero_W_rows)
+            M_z_xi, M_z_p, M_z_s = _project_matrix_on_context(model, cur_ctx, W_lz, use_rec=use_rec)
+            eq_blocks.append(_row_block(M_z_xi, M_z_p, M_z_s))
+            eq_rhs.append(-model.x0[np.asarray(lazy_zero_cells, dtype=np.int64)] / S)
+            eq_meta.append(("x_lazy_zero", eq_cursor, eq_cursor + len(lazy_zero_cells), 1.0))
+            eq_cursor += len(lazy_zero_cells)
+
+        # Pressure coefficient vectors and numerical row scales
+        pr_vecs: list[np.ndarray] = []
+        pr_row_scales = np.ones(n_pr, dtype=np.float64)
+        for pr_i in range(n_pr):
+            v = np.zeros(n_vars, dtype=np.float64)
+            if use_rec:
+                v[:m_eff] = cur_ctx.M_press_xi[pr_i, :]
+            v[idx_pp:idx_pn] = cur_ctx.M_press_p[pr_i, :]
+            v[idx_pn:idx_sp] = -cur_ctx.M_press_p[pr_i, :]
+            v[idx_sp:idx_sn] = cur_ctx.M_press_s[pr_i, :]
+            v[idx_sn : idx_sn + n_s] = -cur_ctx.M_press_s[pr_i, :]
+            pr_vecs.append(v)
+            pr_row_scales[pr_i] = max(1.0, float(np.max(np.abs(v), initial=1.0)))
+
+        if spec.pressure_equalities:
+            for pr_i, eq_val in spec.pressure_equalities.items():
+                rsc = float(pr_row_scales[pr_i])
+                eq_blocks.append(csr_matrix((pr_vecs[pr_i] / rsc).reshape(1, -1)))
+                eq_rhs.append(np.array([float(eq_val) / (S * rsc)], dtype=np.float64))
+                eq_meta.append((f"pr_eq_{pr_i}", eq_cursor, eq_cursor + 1, rsc))
+                eq_cursor += 1
+
+        ub_blocks: list[csr_matrix] = []
+        ub_rhs: list[np.ndarray] = []
+        ub_meta: list[tuple[str, int, int, float]] = []
+        ub_cursor = 0
+
+        # 3 & 5. Active outputs & recipe adoption / local historical / aggregate budget constraints
+        if use_rec:
+            eq_blocks.append(_row_block(
+                -cur_ctx.M_act_xi, -cur_ctx.M_act_p, -cur_ctx.M_act_s,
+                M_x=eye(k_act, format="csr"),
+            ))
+            eq_rhs.append(model.x0[cur_ctx.active_cols] / S)
+            eq_meta.append(("x_act_def", eq_cursor, eq_cursor + k_act, 1.0))
+            eq_cursor += k_act
+
+            S_xi = coo_matrix(
+                (np.ones(m_eff, dtype=np.float64), (cur_ctx.peer_act_idx, np.arange(m_eff))),
+                shape=(k_act, m_eff),
+            ).tocsr()
+            z_tail = csr_matrix((k_act, n_vars - m_eff - k_aux))
+            ub_blocks.append(hstack([S_xi, -spec.nu * eye(k_act, format="csr"), z_tail], format="csr"))
+            ub_rhs.append(np.zeros(k_act, dtype=np.float64))
+            ub_meta.append(("adopt_nu", ub_cursor, ub_cursor + k_act, 1.0))
+            ub_cursor += k_act
+
+            D_xi = coo_matrix(
+                (cur_ctx.rec_dists, (cur_ctx.peer_act_idx, np.arange(m_eff))),
+                shape=(k_act, m_eff),
+            ).tocsr()
+            dh = env.delta_hist[cur_ctx.active_cols]
+            diag_neg_dh = csr_matrix((-dh, (np.arange(k_act), np.arange(k_act))), shape=(k_act, k_act))
+            ub_blocks.append(hstack([D_xi, diag_neg_dh, z_tail], format="csr"))
+            ub_rhs.append(np.zeros(k_act, dtype=np.float64))
+            ub_meta.append(("local_dhist", ub_cursor, ub_cursor + k_act, 1.0))
+            ub_cursor += k_act
+
+            ub_blocks.append(csr_matrix(
+                (cur_ctx.rec_dists, (np.zeros(m_eff, dtype=np.int64), np.arange(m_eff))),
+                shape=(1, n_vars),
+            ))
+            ub_rhs.append(np.array([B_tilde], dtype=np.float64))
+            ub_meta.append(("H_rec", ub_cursor, ub_cursor + 1, 1.0))
+            ub_cursor += 1
+        else:
+            ub_blocks.append(_row_block(None, -cur_ctx.M_act_p, -cur_ctx.M_act_s))
+            ub_rhs.append(model.x0[cur_ctx.active_cols] / S)
+            ub_meta.append(("x_act_nn", ub_cursor, ub_cursor + k_act, 1.0))
+            ub_cursor += k_act
+
+        # 4. Lazy cutting planes for any previously violated inactive cell x_{1,i} >= 0
+        if lazy_cut_cells:
+            W_cuts = np.column_stack(lazy_cut_W_rows)  # (N, n_cuts)
+            M_c_xi, M_c_p, M_c_s = _project_matrix_on_context(model, cur_ctx, W_cuts, use_rec=use_rec)
+            ub_blocks.append(_row_block(None if M_c_xi is None else -M_c_xi, -M_c_p, -M_c_s))
+            ub_rhs.append(model.x0[np.asarray(lazy_cut_cells, dtype=np.int64)] / S)
+            ub_meta.append(("x_lazy_nn", ub_cursor, ub_cursor + len(lazy_cut_cells), 1.0))
+            ub_cursor += len(lazy_cut_cells)
+
+        # 6. Optional linear sign guards G dx >= 0 (i.e. -G dx <= 0)
+        if spec.sign_guard_matrix is not None and spec.W_sign_guards is not None:
+            M_g_xi, M_g_p, M_g_s = _project_matrix_on_context(model, cur_ctx, spec.W_sign_guards, use_rec=use_rec)
+            n_g = spec.W_sign_guards.shape[1]
+            ub_blocks.append(_row_block(None if M_g_xi is None else -M_g_xi, -M_g_p, -M_g_s))
+            ub_rhs.append(np.zeros(n_g, dtype=np.float64))
+            ub_meta.append(("sign_guard", ub_cursor, ub_cursor + n_g, 1.0))
+            ub_cursor += n_g
+
+        # 7. Primary & secondary final-demand envelopes
+        hp_p = env.F_plus[p_idx] / S
+        hm_p = env.F_minus[p_idx] / S
+        hp_s = env.F_plus[s_idx] / S
+        hm_s = env.F_minus[s_idx] / S
+
+        if has_lam_var:
+            ub_blocks.append(hstack([
+                csr_matrix((n_p, idx_pp)), csr_matrix(np.eye(n_p)),
+                csr_matrix((n_p, n_p + 2 * n_s)), csr_matrix(-hp_p.reshape(-1, 1)),
+            ], format="csr"))
+            ub_rhs.append(np.zeros(n_p, dtype=np.float64))
+            ub_meta.append(("pr_p_lam", ub_cursor, ub_cursor + n_p, 1.0))
+            ub_cursor += n_p
+
+            ub_blocks.append(hstack([
+                csr_matrix((n_p, idx_pn)), csr_matrix(np.eye(n_p)),
+                csr_matrix((n_p, 2 * n_s)), csr_matrix(-hm_p.reshape(-1, 1)),
+            ], format="csr"))
+            ub_rhs.append(np.zeros(n_p, dtype=np.float64))
+            ub_meta.append(("pr_n_lam", ub_cursor, ub_cursor + n_p, 1.0))
+            ub_cursor += n_p
+
+            row_gp = np.zeros(n_vars, dtype=np.float64)
+            row_gp[idx_pp:idx_sp] = 1.0
+            row_gp[idx_lam] = -env.H_F_primary / S
+            ub_blocks.append(csr_matrix(row_gp.reshape(1, -1)))
+            ub_rhs.append(np.zeros(1, dtype=np.float64))
+            ub_meta.append(("H_F_p_lam", ub_cursor, ub_cursor + 1, 1.0))
+            ub_cursor += 1
+        elif spec.primary_lambda_cap is not None:
+            row_gp = np.zeros(n_vars, dtype=np.float64)
+            row_gp[idx_pp:idx_sp] = 1.0
+            ub_blocks.append(csr_matrix(row_gp.reshape(1, -1)))
+            ub_rhs.append(np.array([float(spec.primary_lambda_cap) * (env.H_F_primary / S)], dtype=np.float64))
+            ub_meta.append(("H_F_p_cap", ub_cursor, ub_cursor + 1, 1.0))
+            ub_cursor += 1
+
+        if fixed_s_arr is None and spec.allow_secondary_fd and n_s > 0:
+            row_gs = np.zeros(n_vars, dtype=np.float64)
+            row_gs[idx_sp : idx_sn + n_s] = 1.0
+            ub_blocks.append(csr_matrix(row_gs.reshape(1, -1)))
+            ub_rhs.append(np.array([float(spec.secondary_lambda_cap) * (env.H_F_secondary / S)], dtype=np.float64))
+            ub_meta.append(("H_F_s_cap", ub_cursor, ub_cursor + 1, 1.0))
+            ub_cursor += 1
+
+        # 8. Pressure ceilings & value-added floor
+        if spec.pressure_upper_bounds:
+            for pr_i, ub_val in spec.pressure_upper_bounds.items():
+                rsc = float(pr_row_scales[pr_i])
+                ub_blocks.append(csr_matrix((pr_vecs[pr_i] / rsc).reshape(1, -1)))
+                ub_rhs.append(np.array([float(ub_val) / (S * rsc)], dtype=np.float64))
+                ub_meta.append((f"pr_ub_{pr_i}", ub_cursor, ub_cursor + 1, rsc))
+                ub_cursor += 1
+
+        if spec.va_noncontracting:
+            row_v = np.zeros(n_vars, dtype=np.float64)
+            row_v[idx_pp:idx_pn] = -1.0
+            row_v[idx_pn:idx_sp] = 1.0
+            row_v[idx_sp:idx_sn] = -1.0
+            row_v[idx_sn : idx_sn + n_s] = 1.0
+            ub_blocks.append(csr_matrix(row_v.reshape(1, -1)))
+            ub_rhs.append(np.zeros(1, dtype=np.float64))
+            ub_meta.append(("va_nonneg", ub_cursor, ub_cursor + 1, 1.0))
+            ub_cursor += 1
+
+        # 9. Variable bounds (active-only, y_1 >= 0, and floors/caps enforced on ALL products!)
+        exp_cap = spec.expansion_cap_mask
+        prot_fl = spec.protected_floor_mask
+        bounds: list[tuple[float | None, float | None]] = [(0.0, None)] * (m_eff + k_aux)
+        for k_p in range(n_p):
+            pid = int(p_idx[k_p])
+            sgn = float(spec.primary_fd_sign_mask[k_p]) if spec.primary_fd_sign_mask is not None else 0.0
+            if (
+                sgn < 0.0
+                or (exp_cap is not None and bool(exp_cap[pid]))
+                or hp_p[k_p] <= 0.0
+                or x0_prod[pid] <= 1.0e-12
+            ):
+                bounds.append((0.0, 0.0))
+            else:
+                hi = None if (has_lam_var or spec.primary_lambda_cap is None) else float(spec.primary_lambda_cap) * float(hp_p[k_p])
+                bounds.append((0.0, hi))
+        for k_p in range(n_p):
+            pid = int(p_idx[k_p])
+            sgn = float(spec.primary_fd_sign_mask[k_p]) if spec.primary_fd_sign_mask is not None else 0.0
+            max_y = float(model.F0_pos[pid]) / S
+            if (
+                sgn > 0.0
+                or (prot_fl is not None and bool(prot_fl[pid]))
+                or hm_p[k_p] <= 0.0
+                or max_y <= 0.0
+            ):
+                bounds.append((0.0, 0.0))
+            else:
+                hi = max_y if (has_lam_var or spec.primary_lambda_cap is None) else min(max_y, float(spec.primary_lambda_cap) * float(hm_p[k_p]))
+                bounds.append((0.0, hi))
+
+        if fixed_s_arr is not None:
+            # Exact fixed secondary final demand dF_s = fixed_secondary_fd inside the complete LP
+            sp_bnds: list[tuple[float, float]] = []
+            sn_bnds: list[tuple[float, float]] = []
+            for k_s in range(n_s):
+                pid = int(s_idx[k_s])
+                v_s = float(fixed_s_arr[k_s]) / S
+                max_y = float(model.F0_pos[pid]) / S
+                if v_s >= 0.0:
+                    if x0_prod[pid] <= 1.0e-12 and v_s > 1.0e-12:
+                        sp_bnds.append((v_s, 0.0))  # deliberately infeasible bound
+                    elif exp_cap is not None and bool(exp_cap[pid]) and v_s > 1.0e-12:
+                        sp_bnds.append((v_s, 0.0))
+                    else:
+                        sp_bnds.append((v_s, v_s))
+                    sn_bnds.append((0.0, 0.0))
+                else:
+                    neg_v = -v_s
+                    if neg_v > max_y + 1.0e-12 or (prot_fl is not None and bool(prot_fl[pid]) and neg_v > 1.0e-12):
+                        sn_bnds.append((neg_v, 0.0))  # violates y1 >= 0 or protected floor -> infeasible
+                    else:
+                        sn_bnds.append((neg_v, neg_v))
+                    sp_bnds.append((0.0, 0.0))
+            bounds.extend(sp_bnds)
+            bounds.extend(sn_bnds)
+        elif not spec.allow_secondary_fd:
+            bounds.extend([(0.0, 0.0)] * (2 * n_s))
+        else:
+            for k_s in range(n_s):
+                pid = int(s_idx[k_s])
+                if (exp_cap is not None and bool(exp_cap[pid])) or hp_s[k_s] <= 0.0 or x0_prod[pid] <= 1.0e-12:
+                    bounds.append((0.0, 0.0))
+                else:
+                    bounds.append((0.0, float(spec.secondary_lambda_cap) * float(hp_s[k_s])))
+            for k_s in range(n_s):
+                pid = int(s_idx[k_s])
+                max_y = float(model.F0_pos[pid]) / S
+                if (prot_fl is not None and bool(prot_fl[pid])) or hm_s[k_s] <= 0.0 or max_y <= 0.0:
+                    bounds.append((0.0, 0.0))
+                else:
+                    bounds.append((0.0, min(max_y, float(spec.secondary_lambda_cap) * float(hm_s[k_s]))))
+        if has_lam_var:
+            bounds.append((0.0, None))
+
+        # 10. Objective vector
+        if spec.objective == "min_primary_stretch":
+            c_obj = np.zeros(n_vars, dtype=np.float64)
+            c_obj[idx_lam] = 1.0
+        elif spec.objective == "min_pressure":
+            p_i = spec.objective_pressure_idx
+            c_obj = pr_vecs[p_i] / float(pr_row_scales[p_i])
+            if spec.secondary_pressure_idx is not None and spec.augmecon_eps > 0.0:
+                s_i = spec.secondary_pressure_idx
+                c_obj = c_obj + spec.augmecon_eps * (pr_vecs[s_i] / float(pr_row_scales[s_i]))
+        elif spec.objective == "max_va":
+            c_obj = np.zeros(n_vars, dtype=np.float64)
+            c_obj[idx_pp:idx_pn] = -1.0
+            c_obj[idx_pn:idx_sp] = 1.0
+            c_obj[idx_sp:idx_sn] = -1.0
+            c_obj[idx_sn : idx_sn + n_s] = 1.0
+        elif spec.objective in ("min_product_fd", "max_product_fd"):
+            pid_obj = int(spec.objective_product_idx)
+            if pid_obj < 0 or pid_obj >= n_prod:
+                raise ValueError(f"objective_product_idx {pid_obj} out of range [0, {n_prod})")
+            c_obj = np.zeros(n_vars, dtype=np.float64)
+            sgn_obj = 1.0 if spec.objective == "min_product_fd" else -1.0
+            if ctx.primary_product_mask[pid_obj]:
+                k_obj = int(np.flatnonzero(p_idx == pid_obj)[0])
+                c_obj[idx_pp + k_obj] = sgn_obj
+                c_obj[idx_pn + k_obj] = -sgn_obj
+            else:
+                k_obj = int(np.flatnonzero(s_idx == pid_obj)[0])
+                c_obj[idx_sp + k_obj] = sgn_obj
+                c_obj[idx_sn + k_obj] = -sgn_obj
+        else:
+            raise ValueError(f"Unknown objective: {spec.objective!r}")
+
+        A_ub_mat = cast(csr_matrix, vstack(ub_blocks, format="csr"))
+        b_ub_vec = np.concatenate(ub_rhs)
+        A_eq_mat = cast(csr_matrix, vstack(eq_blocks, format="csr"))
+        b_eq_vec = np.concatenate(eq_rhs)
+
+        res = run_linprog_highs(
+            c=c_obj, A_ub=A_ub_mat, b_ub=b_ub_vec, A_eq=A_eq_mat, b_eq=b_eq_vec,
+            bounds=bounds, prefer_ipm=use_rec,
+        )
+
+        # Infeasible master -> Phase-I feasibility-restoration pricing with quantitative dual lower bound!
+        if not res.success or res.x is None:
+            is_infeas = int(res.status) == 2
+            if is_infeas and enable_pricing and use_rec and not phase1_attempted:
+                phase1_attempted = True
+                eq_slack_rows: list[int] = []
+                for tag, r0, r1, _ in eq_meta:
+                    if tag != "x_act_def":
+                        eq_slack_rows.extend(range(r0, r1))
+                ub_slack_rows: list[int] = []
+                for tag, r0, r1, _ in ub_meta:
+                    if tag in ("sign_guard", "va_nonneg", "x_lazy_nn") or tag.startswith("pr_ub_"):
+                        ub_slack_rows.extend(range(r0, r1))
+                n_a_eq = len(eq_slack_rows)
+                n_a_ub = len(ub_slack_rows)
+                n_art = 2 * n_a_eq + n_a_ub
+                if n_art > 0:
+                    eq_art = coo_matrix(
+                        (
+                            np.concatenate([np.ones(n_a_eq), -np.ones(n_a_eq)]),
+                            (np.concatenate([eq_slack_rows, eq_slack_rows]), np.arange(2 * n_a_eq, dtype=np.int64)),
+                        ),
+                        shape=(A_eq_mat.shape[0], n_art),
+                        dtype=np.float64,
+                    ).tocsr() if n_a_eq else csr_matrix((A_eq_mat.shape[0], n_art))
+                    ub_art = coo_matrix(
+                        (-np.ones(n_a_ub), (ub_slack_rows, np.arange(2 * n_a_eq, n_art, dtype=np.int64))),
+                        shape=(A_ub_mat.shape[0], n_art),
+                        dtype=np.float64,
+                    ).tocsr() if n_a_ub else csr_matrix((A_ub_mat.shape[0], n_art))
+                    c_p1 = np.concatenate([np.zeros(n_vars, dtype=np.float64), np.ones(n_art, dtype=np.float64)])
+                    bnds_p1 = list(bounds) + [(0.0, None)] * n_art
+                    A_ub_p1 = cast(csr_matrix, hstack([A_ub_mat, ub_art], format="csr"))
+                    A_eq_p1 = cast(csr_matrix, hstack([A_eq_mat, eq_art], format="csr"))
+                    res_p1 = run_linprog_highs(
+                        c=c_p1,
+                        A_ub=A_ub_p1,
+                        b_ub=b_ub_vec,
+                        A_eq=A_eq_p1,
+                        b_eq=b_eq_vec,
+                        bounds=bnds_p1,
+                        prefer_ipm=True,
+                    )
+                    if res_p1.success and res_p1.x is not None:
+                        p1_val = float(res_p1.fun)
+                        phase1_primal_obj = p1_val
+                        pricing_checked = True
+                        if (
+                            hasattr(res_p1, "eqlin") and res_p1.eqlin is not None
+                            and hasattr(res_p1, "ineqlin") and res_p1.ineqlin is not None
+                            and getattr(res_p1, "full_lower_marginals", None) is not None
+                        ):
+                            p1_dual_obj, p1_pd_gap, p1_dfeas = reconstruct_highs_dual_audit(
+                                c=c_p1, A_eq=A_eq_p1, b_eq=b_eq_vec,
+                                A_ub=A_ub_p1, b_ub=b_ub_vec, bounds=bnds_p1, res=res_p1,
+                            )
+                            dual_ok_p1 = math.isfinite(p1_dual_obj) and math.isfinite(p1_dfeas) and p1_dfeas <= 1.0e-4
+                            p1_base = min(p1_dual_obj, p1_val) if dual_ok_p1 else math.nan
+                            d_err, min_rc, neg_cnt, eta_max, p1_lag_lb, cands, eta_cands = _evaluate_rcot_pricing_audit(
+                                model, cur_ctx, env, spec, res=res_p1, recon_x1=None,
+                                phase1_mode=True, pr_row_scales=pr_row_scales,
+                                eq_meta=eq_meta, ub_meta=ub_meta,
+                                lazy_cut_cells=lazy_cut_cells, lazy_zero_cells=lazy_zero_cells,
+                                frozen_idx=frozen_idx, row_prod=row_prod, chi_all=chi_all,
+                                x0_prod=x0_prod, cols_by_prod=cols_by_prod,
+                                bounds=bnds_p1, idx_pp=idx_pp, idx_lam=idx_lam,
+                                has_lam_var=has_lam_var, hp_p=hp_p, hm_p=hm_p,
+                                S_scale=S, B_tilde=B_tilde, rm_dual_base=p1_base,
+                                compute_lagrangian_bound=bool(dual_ok_p1 and lagrangian_dual_iters > 0),
+                                lagrangian_iters=lagrangian_dual_iters,
+                                tols=tols,
+                            )
+                            pricing_dual_err = d_err
+                            pricing_min_rc = min_rc
+                            pricing_neg_rc_count = neg_cnt
+                            pricing_eta_max = eta_max
+                            if d_err <= tols.pricing_dual_check_tol and math.isfinite(eta_max) and dual_ok_p1:
+                                p1_eta_lb = p1_base - eta_max * B_tilde
+                                phase1_dual_lb = (
+                                    max(p1_eta_lb, p1_lag_lb)
+                                    if math.isfinite(p1_lag_lb)
+                                    else p1_eta_lb
+                                )
+                                # Full-library infeasibility requires a strictly positive full-library lower bound!
+                                if p1_val > 1.0e-7 and phase1_dual_lb > 1.0e-7:
+                                    return (
+                                        RcotSolveResult(
+                                            status="infeasible_full_library_certified", objective_value=math.nan,
+                                            xi_opt=np.zeros(m_peer), dF_primary=np.zeros(n_p), dF_secondary=np.zeros(n_s),
+                                            primary_stretch_opt=math.nan, reconstructed=None, validation=None,
+                                            lazy_cut_rounds=total_lazy_rounds,
+                                            lazy_cuts_added=len(lazy_cut_cells) + len(lazy_zero_cells),
+                                            pricing_checked=True, pricing_certified=True,
+                                            pricing_dual_check_err=d_err, pricing_min_reduced_cost=min_rc,
+                                            pricing_neg_rc_count=neg_cnt, pricing_rounds=pricing_rounds,
+                                            pricing_added_cols=pricing_added, active_cols_final=k_act,
+                                            active_nonbaseline_options=0, solve_seconds=perf_counter() - t0,
+                                            peak_rss_mb=_peak_rss_mb(),
+                                            restricted_dual_obj=p1_dual_obj,
+                                            primal_dual_gap=p1_pd_gap,
+                                            dual_feasibility_err=p1_dfeas,
+                                            pricing_eta_max=eta_max,
+                                            phase1_primal_obj=phase1_primal_obj,
+                                            phase1_dual_lower_bound=phase1_dual_lb,
+                                        ),
+                                        cur_ctx,
+                                    )
+                                pool = cands if cands else eta_cands
+                                if pool and pricing_rounds < max_pricing_rounds:
+                                    cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                                    if n_added > 0:
+                                        pricing_added += n_added
+                                        pricing_rounds += 1
+                                        phase1_attempted = False
+                                        continue
+                                st_inf = (
+                                    "infeasible_pricing_round_limit"
+                                    if p1_val > 1.0e-7
+                                    else "infeasible_restricted"
+                                )
+                            else:
+                                st_inf = "infeasible_restricted"
+                            return (
+                                RcotSolveResult(
+                                    status=st_inf, objective_value=math.nan,
+                                    xi_opt=np.zeros(m_peer), dF_primary=np.zeros(n_p), dF_secondary=np.zeros(n_s),
+                                    primary_stretch_opt=math.nan, reconstructed=None, validation=None,
+                                    lazy_cut_rounds=total_lazy_rounds,
+                                    lazy_cuts_added=len(lazy_cut_cells) + len(lazy_zero_cells),
+                                    pricing_checked=True, pricing_certified=False,
+                                    pricing_dual_check_err=d_err, pricing_min_reduced_cost=min_rc,
+                                    pricing_neg_rc_count=neg_cnt, pricing_rounds=pricing_rounds,
+                                    pricing_added_cols=pricing_added, active_cols_final=k_act,
+                                    active_nonbaseline_options=0, solve_seconds=perf_counter() - t0,
+                                    peak_rss_mb=_peak_rss_mb(),
+                                    pricing_eta_max=pricing_eta_max,
+                                    phase1_primal_obj=phase1_primal_obj,
+                                    phase1_dual_lower_bound=phase1_dual_lb,
+                                ),
+                                cur_ctx,
+                            )
+
+            status = "infeasible_restricted" if is_infeas else f"solver_failed:{res.message}"
+            return (
+                RcotSolveResult(
+                    status=status, objective_value=math.nan,
+                    xi_opt=np.zeros(m_peer), dF_primary=np.zeros(n_p), dF_secondary=np.zeros(n_s),
+                    primary_stretch_opt=math.nan, reconstructed=None, validation=None,
+                    lazy_cut_rounds=total_lazy_rounds,
+                    lazy_cuts_added=len(lazy_cut_cells) + len(lazy_zero_cells),
+                    pricing_checked=pricing_checked, pricing_certified=pricing_certified,
+                    pricing_dual_check_err=pricing_dual_err, pricing_min_reduced_cost=pricing_min_rc,
+                    pricing_neg_rc_count=pricing_neg_rc_count, pricing_rounds=pricing_rounds,
+                    pricing_added_cols=pricing_added, active_cols_final=k_act,
+                    active_nonbaseline_options=0, solve_seconds=perf_counter() - t0,
+                    peak_rss_mb=_peak_rss_mb(),
+                    pricing_eta_max=pricing_eta_max,
+                    phase1_primal_obj=phase1_primal_obj,
+                    phase1_dual_lower_bound=phase1_dual_lb,
+                ),
+                cur_ctx,
+            )
+
+        raw_x = np.asarray(res.x, dtype=np.float64)
+        sol = np.maximum(raw_x, 0.0)
+        xi_opt = sol[:m_eff] * S if use_rec else np.zeros(m_peer, dtype=np.float64)
+        dF_p = (sol[idx_pp:idx_pn] - sol[idx_pn:idx_sp]) * S
+        dF_s = (sol[idx_sp:idx_sn] - sol[idx_sn : idx_sn + n_s]) * S
+        lam_val = float(sol[idx_lam]) if has_lam_var else math.nan
+
+        def _check_and_add_lazy_cuts(
+            x1_vec: np.ndarray,
+            *,
+            _total_lazy: int = total_lazy_rounds,
+            _ctx: RcotActiveContext = cur_ctx,
+        ) -> bool:
+            if _total_lazy >= max_lazy_rounds:
+                return False
+            added = False
+            if float(np.min(x1_vec, initial=0.0)) < -tols.x1_min:
+                existing_set = set(lazy_cut_cells) | {int(c) for c in _ctx.active_cols.tolist()}
+                viol_cells = [
+                    int(i) for i in np.argsort(x1_vec)
+                    if x1_vec[i] < -tols.x1_min and int(i) not in existing_set
+                ][:25]
+                if viol_cells:
+                    E_cut = np.zeros((n, len(viol_cells)), dtype=np.float64)
+                    for c_i, cell_idx in enumerate(viol_cells):
+                        E_cut[cell_idx, c_i] = 1.0
+                    W_new = solve_adjoint_leontief_parallel(model.A0, E_cut, workers=workers)
+                    for c_i, cell_idx in enumerate(viol_cells):
+                        lazy_cut_cells.append(cell_idx)
+                        lazy_cut_W_rows.append(W_new[:, c_i])
+                    added = True
+            if not spec.allow_inactive_activation:
+                inact_mask = model.x0 <= 1.0e-12
+                if np.any(inact_mask) and float(np.max(np.abs(x1_vec[inact_mask]), initial=0.0)) > tols.inactive_x0_zero:
+                    existing_z = set(lazy_zero_cells) | {int(c) for c in frozen_idx.tolist()}
+                    inact_viol = [
+                        int(i) for i in np.flatnonzero(inact_mask)
+                        if abs(float(x1_vec[i])) > tols.inactive_x0_zero and int(i) not in existing_z
+                    ][:25]
+                    if inact_viol:
+                        E_z = np.zeros((n, len(inact_viol)), dtype=np.float64)
+                        for c_i, cell_idx in enumerate(inact_viol):
+                            E_z[cell_idx, c_i] = 1.0
+                        W_z_new = solve_adjoint_leontief_parallel(model.A0, E_z, workers=workers)
+                        for c_i, cell_idx in enumerate(inact_viol):
+                            lazy_zero_cells.append(cell_idx)
+                            lazy_zero_W_rows.append(W_z_new[:, c_i])
+                        added = True
+            return added
+
+        rm_dual_obj, rm_pd_gap, rm_dfeas = reconstruct_highs_dual_audit(
+            c=c_obj, A_eq=A_eq_mat, b_eq=b_eq_vec, A_ub=A_ub_mat, b_ub=b_ub_vec,
+            bounds=bounds, res=res,
+        )
+        rm_dual_ok = math.isfinite(rm_dual_obj) and math.isfinite(rm_dfeas) and rm_dfeas <= 1.0e-4
+        rm_dual_base = min(rm_dual_obj, float(res.fun)) if rm_dual_ok else math.nan
+        va0 = float(np.sum(model.y0_bal))
+
+        def _lp_dual_to_objective_bound(
+            lp_dual_val: float,
+            primal_val: float,
+            *,
+            _pr_scales: np.ndarray = pr_row_scales,
+            _va0: float = va0,
+        ) -> tuple[float, float]:
+            if not math.isfinite(lp_dual_val):
+                return math.nan, math.nan
+            if spec.objective == "min_primary_stretch":
+                db = max(0.0, min(primal_val, lp_dual_val))
+                return db, max(0.0, primal_val - db)
+            if spec.objective == "min_pressure":
+                if spec.secondary_pressure_idx is not None and spec.augmecon_eps > 0.0:
+                    return math.nan, math.nan
+                p_i_loc = spec.objective_pressure_idx
+                rsc_loc = float(_pr_scales[p_i_loc])
+                db = min(primal_val, lp_dual_val * S * rsc_loc)
+                return db, max(0.0, primal_val - db)
+            if spec.objective == "max_va":
+                if abs(_va0) <= 1.0e-12:
+                    return math.nan, math.nan
+                db = max(primal_val, (-lp_dual_val) * S / _va0)
+                return db, max(0.0, db - primal_val)
+            if spec.objective == "min_product_fd":
+                db = min(primal_val, lp_dual_val * S)
+                return db, max(0.0, primal_val - db)
+            if spec.objective == "max_product_fd":
+                db = max(primal_val, (-lp_dual_val) * S)
+                return db, max(0.0, db - primal_val)
+            return math.nan, math.nan
+
+        def _lp_primal_units(
+            *,
+            _lam_val: float = lam_val,
+            _pr_vecs: Sequence[np.ndarray] = pr_vecs,
+            _sol: np.ndarray = sol,
+            _dF_p: np.ndarray = dF_p,
+            _dF_s: np.ndarray = dF_s,
+            _va0: float = va0,
+        ) -> float:
+            if spec.objective == "min_primary_stretch":
+                return _lam_val
+            if spec.objective == "min_pressure":
+                p_i_loc = spec.objective_pressure_idx
+                return float(np.dot(_pr_vecs[p_i_loc], _sol)) * S
+            if spec.objective == "max_va":
+                return (float(np.sum(_dF_p) + np.sum(_dF_s)) / _va0) if abs(_va0) > 1.0e-12 else 0.0
+            pid_obj_loc = int(spec.objective_product_idx)
+            if ctx.primary_product_mask[pid_obj_loc]:
+                k_obj_loc = int(np.flatnonzero(p_idx == pid_obj_loc)[0])
+                return float(_dF_p[k_obj_loc])
+            k_obj_loc = int(np.flatnonzero(s_idx == pid_obj_loc)[0])
+            return float(_dF_s[k_obj_loc])
+
+        # Fast intermediate pricing path: skip full A_1 build + Collatz-Wielandt when continuing to price!
+        # Full independent reconstruction + Collatz-Wielandt + validation STILL runs unconditionally before return.
+        has_gap_target = (pricing_gap_abs_tol > 0.0) or (pricing_gap_rel_tol > 0.0)
+        can_price_this_round = (
+            enable_pricing
+            and use_rec
+            and hasattr(res, "eqlin") and res.eqlin is not None
+            and hasattr(res, "ineqlin") and res.ineqlin is not None
+            and getattr(res, "full_lower_marginals", None) is not None
+        )
+        if can_price_this_round and pricing_rounds < max_pricing_rounds:
+            # Lightweight L0 solve for lazy-cut screening & x_scale (identical to exact x1 to ~1e-13)
+            dF_all_tmp = np.zeros(n_prod, dtype=np.float64)
+            dF_all_tmp[p_idx] = dF_p
+            dF_all_tmp[s_idx] = dF_s
+            rhs_tmp = model.y0_bal + np.asarray(model.D_fin.dot(dF_all_tmp), dtype=np.float64).reshape(-1)
+            if xi_opt.size > 0 and cur_ctx.flat_peers:
+                col_db_tmp: dict[int, np.ndarray] = {}
+                for o_i, opt in enumerate(cur_ctx.flat_peers):
+                    xv = float(xi_opt[o_i])
+                    if xv > 1.0e-15:
+                        col_db_tmp[opt.act_pos] = (
+                            col_db_tmp[opt.act_pos] + xv * opt.db_col
+                            if opt.act_pos in col_db_tmp
+                            else xv * opt.db_col
+                        )
+                for a_pos, db_sum in col_db_tmp.items():
+                    rhs_tmp += np.asarray(cur_ctx.U_lift_mats[a_pos].dot(db_sum), dtype=np.float64).reshape(-1)
+            x1_fast, fast_ok, _ = solve_leontief_sparse(model.A0, rhs_tmp, transpose=False, tol=1.0e-11)
+            if fast_ok:
+                if _check_and_add_lazy_cuts(x1_fast):
+                    total_lazy_rounds += 1
+                    continue
+                x1_feas_fast = (
+                    float(np.min(x1_fast, initial=0.0)) >= -tols.x1_min
+                    and (
+                        spec.allow_inactive_activation
+                        or float(np.max(np.abs(x1_fast[model.x0 <= 1.0e-12]), initial=0.0)) <= tols.inactive_x0_zero
+                    )
+                )
+                if x1_feas_fast:
+                    check_lag_now = bool(
+                        has_gap_target
+                        and lagrangian_dual_iters > 0
+                        and rm_dual_ok
+                        and (pricing_rounds > 0)
+                        and (dual_bound_check_interval <= 1 or (pricing_rounds % dual_bound_check_interval == 0))
+                    )
+                    d_err, min_rc, neg_cnt, eta_max, lag_dual, cands, eta_cands = _evaluate_rcot_pricing_audit(
+                        model, cur_ctx, env, spec, res=res, recon_x1=x1_fast,
+                        phase1_mode=False, pr_row_scales=pr_row_scales,
+                        eq_meta=eq_meta, ub_meta=ub_meta,
+                        lazy_cut_cells=lazy_cut_cells, lazy_zero_cells=lazy_zero_cells,
+                        frozen_idx=frozen_idx, row_prod=row_prod, chi_all=chi_all,
+                        x0_prod=x0_prod, cols_by_prod=cols_by_prod,
+                        bounds=bounds, idx_pp=idx_pp, idx_lam=idx_lam,
+                        has_lam_var=has_lam_var, hp_p=hp_p, hm_p=hm_p,
+                        S_scale=S, B_tilde=B_tilde, rm_dual_base=rm_dual_base,
+                        compute_lagrangian_bound=check_lag_now,
+                        lagrangian_iters=lagrangian_dual_iters,
+                        tols=tols,
+                    )
+                    if d_err <= tols.pricing_dual_check_tol:
+                        # Check whether we already reached exact zero-rc or target optimality gap
+                        lp_primal_est = _lp_primal_units()
+                        eta_lp_dual = (rm_dual_base - eta_max * B_tilde) if (math.isfinite(rm_dual_base) and math.isfinite(eta_max)) else math.nan
+                        best_lp_dual = max(eta_lp_dual, lag_dual) if (math.isfinite(eta_lp_dual) and math.isfinite(lag_dual)) else (
+                            lag_dual if math.isfinite(lag_dual) else eta_lp_dual
+                        )
+                        _, est_gap = _lp_dual_to_objective_bound(best_lp_dual, lp_primal_est)
+                        stop_gap_tol = pricing_gap_abs_tol + pricing_gap_rel_tol * max(1.0, abs(lp_primal_est))
+                        already_done = (
+                            (neg_cnt == 0)
+                            or (has_gap_target and math.isfinite(est_gap) and est_gap <= stop_gap_tol)
+                        )
+                        if not already_done:
+                            pool = cands if cands else eta_cands
+                            if pool:
+                                cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                                if n_added > 0:
+                                    pricing_added += n_added
+                                    pricing_rounds += 1
+                                    continue
+
+        # FULL INDEPENDENT RECONSTRUCTION (always executed on every returned state!)
+        if use_rec and A0_csc_cached is None:
+            A0_csc_cached = model.A0.tocsc()
+        recon = reconstruct_rcot_state(
+            model, cur_ctx, env,
+            xi_opt=xi_opt, dF_primary=dF_p, dF_secondary=dF_s,
+            target_matrix=spec.target_matrix, target_rhs=spec.target_rhs,
+            A0_csc=A0_csc_cached,
+        )
+
+        # INNER LOOP: Lazy x_{1,i} >= 0 and inactive-cell x_{1,i} = 0 cutting planes on exact reconstructed x_1
+        if _check_and_add_lazy_cuts(recon.x1):
+            total_lazy_rounds += 1
+            continue
+
+        # Convert objective to reconstructed physical/economic units
+        lp_obj_units = _lp_primal_units()
+        if spec.objective == "min_primary_stretch":
+            obj_v = float(recon.lambda_primary_realized)
+        elif spec.objective == "min_pressure":
+            obj_v = float(recon.delta_pressures[spec.objective_pressure_idx])
+        elif spec.objective == "max_va":
+            obj_v = float(recon.va_change_frac)
+        else:
+            obj_v = float(recon.dF_all[int(spec.objective_product_idx)])
+
+        primal_bound = obj_v
+        dual_bound = obj_v if (not use_rec) else math.nan
+        optimality_gap = 0.0 if (not use_rec) else math.nan
+        gap_certified_stop = False
+
+        # FINAL OUTER PRICING AUDIT + EXACT OMITTED-CELL LAGRANGIAN DUAL BOUND
+        if (
+            can_price_this_round
+            and recon.min_x1_all >= -tols.x1_min
+            and (spec.allow_inactive_activation or recon.max_abs_inactive_x0_x1 <= tols.inactive_x0_zero)
+        ):
+            pricing_checked = True
+            d_err, min_rc, neg_cnt, eta_max, lag_dual, cands, eta_cands = _evaluate_rcot_pricing_audit(
+                model, cur_ctx, env, spec, res=res, recon_x1=recon.x1,
+                phase1_mode=False, pr_row_scales=pr_row_scales,
+                eq_meta=eq_meta, ub_meta=ub_meta,
+                lazy_cut_cells=lazy_cut_cells, lazy_zero_cells=lazy_zero_cells,
+                frozen_idx=frozen_idx, row_prod=row_prod, chi_all=chi_all,
+                x0_prod=x0_prod, cols_by_prod=cols_by_prod,
+                bounds=bounds, idx_pp=idx_pp, idx_lam=idx_lam,
+                has_lam_var=has_lam_var, hp_p=hp_p, hm_p=hm_p,
+                S_scale=S, B_tilde=B_tilde, rm_dual_base=rm_dual_base,
+                compute_lagrangian_bound=bool(rm_dual_ok and lagrangian_dual_iters > 0),
+                lagrangian_iters=lagrangian_dual_iters,
+                tols=tols,
+            )
+            pricing_dual_err = d_err
+            pricing_min_rc = min_rc
+            pricing_neg_rc_count = neg_cnt
+            pricing_eta_max = eta_max
+            if d_err <= tols.pricing_dual_check_tol:
+                eta_lp_dual = (rm_dual_base - eta_max * B_tilde) if (math.isfinite(rm_dual_base) and math.isfinite(eta_max)) else math.nan
+                best_lp_dual = max(eta_lp_dual, lag_dual) if (math.isfinite(eta_lp_dual) and math.isfinite(lag_dual)) else (
+                    lag_dual if math.isfinite(lag_dual) else eta_lp_dual
+                )
+                dual_bound, optimality_gap = _lp_dual_to_objective_bound(best_lp_dual, primal_bound)
+                cert_gap_tol = tols.obj_abs + tols.obj_rel * max(1.0, abs(primal_bound))
+                scalarized_press = (
+                    spec.objective == "min_pressure"
+                    and spec.secondary_pressure_idx is not None
+                    and spec.augmecon_eps > 0.0
+                )
+                gap_certified = True if scalarized_press else (math.isfinite(optimality_gap) and optimality_gap <= cert_gap_tol)
+                target_gap_tol = pricing_gap_abs_tol + pricing_gap_rel_tol * max(1.0, abs(primal_bound))
+                if neg_cnt == 0 and gap_certified:
+                    pricing_certified = True
+                elif has_gap_target and (not scalarized_press) and math.isfinite(optimality_gap) and optimality_gap <= target_gap_tol:
+                    pricing_certified = True
+                    gap_certified_stop = True
+                elif pricing_rounds < max_pricing_rounds:
+                    pool = cands if cands else eta_cands
+                    if pool:
+                        cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                        if n_added > 0:
+                            pricing_added += n_added
+                            pricing_rounds += 1
+                            continue
+                    pricing_certified = False
+                else:
+                    pricing_certified = False
+            else:
+                pricing_certified = False
+
+        val_rep = validate_rcot_solution(
+            model, cur_ctx, env, recon, spec,
+            xi_opt=xi_opt, dF_primary=dF_p, dF_secondary=dF_s,
+            primary_stretch_opt=lam_val if has_lam_var else recon.lambda_primary_realized,
+            lp_obj_reconstructed_units=lp_obj_units,
+            tols=tols,
+            raw_lp_x=raw_x, A_eq=A_eq_mat, b_eq=b_eq_vec,
+            A_ub=A_ub_mat, b_ub=b_ub_vec, bounds=bounds,
+        )
+        dual_sum = _extract_rcot_dual_summary(model, cur_ctx, res=res, eq_meta=eq_meta, ub_meta=ub_meta)
+
+        if not val_rep.passed:
+            final_status = "validation_failed"
+            pricing_certified = False
+        elif enable_pricing and use_rec:
+            if pricing_certified:
+                final_status = "full_library_gap_certified" if gap_certified_stop else "full_library_certified"
+            elif pricing_checked and math.isfinite(pricing_dual_err) and pricing_dual_err <= tols.pricing_dual_check_tol:
+                final_status = "pricing_round_limit_reached"
+            else:
+                final_status = "restricted_optimal"
+        else:
+            final_status = "restricted_optimal"
+
+        return (
+            RcotSolveResult(
+                status=final_status,
+                objective_value=obj_v,
+                xi_opt=xi_opt,
+                dF_primary=dF_p,
+                dF_secondary=dF_s,
+                primary_stretch_opt=lam_val if has_lam_var else recon.lambda_primary_realized,
+                reconstructed=recon,
+                validation=val_rep,
+                lazy_cut_rounds=total_lazy_rounds,
+                lazy_cuts_added=len(lazy_cut_cells) + len(lazy_zero_cells),
+                pricing_checked=pricing_checked,
+                pricing_certified=pricing_certified,
+                pricing_dual_check_err=pricing_dual_err,
+                pricing_min_reduced_cost=pricing_min_rc,
+                pricing_neg_rc_count=pricing_neg_rc_count,
+                pricing_rounds=pricing_rounds,
+                pricing_added_cols=pricing_added,
+                active_cols_final=k_act,
+                active_nonbaseline_options=int(np.count_nonzero(xi_opt > 1.0e-8)),
+                solve_seconds=perf_counter() - t0,
+                peak_rss_mb=_peak_rss_mb(),
+                dual_summary=dual_sum,
+                primal_bound=primal_bound,
+                dual_bound=dual_bound,
+                optimality_gap=optimality_gap,
+                restricted_dual_obj=rm_dual_obj,
+                primal_dual_gap=rm_pd_gap,
+                dual_feasibility_err=rm_dfeas,
+                pricing_eta_max=pricing_eta_max,
+                phase1_primal_obj=phase1_primal_obj,
+                phase1_dual_lower_bound=phase1_dual_lb,
+            ),
+            cur_ctx,
+        )
+
+
+def solve_lexicographic_rcot_lp(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    env: RcotEnvelope,
+    spec: RcotLPProblemSpec,
+    *,
+    secondary_pressure_idx: int,
+    lex_rel_tol: float = 1.0e-7,
+    **solve_kwargs: Any,
+) -> tuple[RcotSolveResult, RcotActiveContext]:
+    """Exact 2-stage lexicographic RCOT pressure optimization with independent stage certification.
+
+    Both Stage 1 (primary pressure) and Stage 2 (secondary pressure subject to
+    the primary objective lock) run with the caller's full ``solve_kwargs``
+    (including full-library pricing when ``enable_pricing=True``).  Stage 2
+    failure or primary-lock violation fails closed and NEVER silently returns
+    the Stage 1 solution as a successful lexicographic optimum.
+    """
+    tols = solve_kwargs.get("tols", DEFAULT_RCOT_TOLERANCES)
+
+    spec1 = replace(spec, augmecon_eps=0.0, secondary_pressure_idx=None)
+    sr1, ctx1 = solve_rcot_lp(model, ctx, env, spec1, **solve_kwargs)
+    if not is_valid_primal_optimum(sr1.status) or sr1.reconstructed is None:
+        return (
+            replace(
+                sr1,
+                primary_status=sr1.status,
+                secondary_status="skipped_primary_not_optimal",
+                primary_objective_value=sr1.objective_value,
+                primary_dual_bound=sr1.dual_bound,
+            ),
+            ctx1,
+        )
+    if spec.objective != "min_pressure":
+        return (
+            replace(
+                sr1,
+                primary_status=sr1.status,
+                secondary_status="skipped_non_pressure_objective",
+                primary_objective_value=sr1.objective_value,
+                primary_dual_bound=sr1.dual_bound,
+            ),
+            ctx1,
+        )
+
+    p_i = spec.objective_pressure_idx
+    val1 = float(sr1.reconstructed.delta_pressures[p_i])
+    base_p = abs(float(model.baseline_pressure_totals[p_i]))
+    lock_tol = 1.0e-4 + lex_rel_tol * max(1.0, abs(val1), base_p)
+    ubs = dict(spec.pressure_upper_bounds or {})
+    lock_ub = min(float(ubs[p_i]), val1 + lock_tol) if p_i in ubs else (val1 + lock_tol)
+    ubs[p_i] = lock_ub
+
+    spec2 = replace(
+        spec,
+        objective="min_pressure",
+        objective_pressure_idx=secondary_pressure_idx,
+        secondary_pressure_idx=None,
+        augmecon_eps=0.0,
+        pressure_upper_bounds=ubs,
+    )
+    # Run Stage 2 with the EXACT SAME pricing/certification settings as Stage 1!
+    sr2, ctx2 = solve_rcot_lp(model, ctx1, env, spec2, **solve_kwargs)
+
+    def _combine_max_finite(a: float, b: float) -> float:
+        vals = [v for v in (a, b) if math.isfinite(v)]
+        return max(vals) if vals else math.nan
+
+    def _combine_min_finite(a: float, b: float) -> float:
+        vals = [v for v in (a, b) if math.isfinite(v)]
+        return min(vals) if vals else math.nan
+
+    stage2_ok = is_valid_primal_optimum(sr2.status) and sr2.reconstructed is not None
+    lock_verified = False
+    val2_p1 = math.nan
+    val2_p2 = math.nan
+    if stage2_ok and sr2.reconstructed is not None:
+        val2_p1 = float(sr2.reconstructed.delta_pressures[p_i])
+        val2_p2 = float(sr2.reconstructed.delta_pressures[secondary_pressure_idx])
+        lock_verify_tol = tols.pressure_abs + tols.pressure_rel * max(1.0, base_p, abs(lock_ub))
+        lock_verified = bool(math.isfinite(val2_p1) and val2_p1 <= lock_ub + lock_verify_tol)
+
+    if (not stage2_ok) or (not lock_verified):
+        fail_status = (
+            f"lexicographic_stage2_failed:{sr2.status}"
+            if not stage2_ok
+            else "lexicographic_lock_violated"
+        )
+        failed = RcotSolveResult(
+            status=fail_status,
+            objective_value=math.nan,
+            xi_opt=np.zeros_like(sr2.xi_opt),
+            dF_primary=np.zeros_like(sr2.dF_primary),
+            dF_secondary=np.zeros_like(sr2.dF_secondary),
+            primary_stretch_opt=math.nan,
+            reconstructed=None,
+            validation=sr2.validation,
+            lazy_cut_rounds=sr1.lazy_cut_rounds + sr2.lazy_cut_rounds,
+            lazy_cuts_added=sr1.lazy_cuts_added + sr2.lazy_cuts_added,
+            pricing_checked=bool(sr1.pricing_checked or sr2.pricing_checked),
+            pricing_certified=False,
+            pricing_dual_check_err=_combine_max_finite(sr1.pricing_dual_check_err, sr2.pricing_dual_check_err),
+            pricing_min_reduced_cost=_combine_min_finite(sr1.pricing_min_reduced_cost, sr2.pricing_min_reduced_cost),
+            pricing_neg_rc_count=max(0, sr1.pricing_neg_rc_count) + max(0, sr2.pricing_neg_rc_count),
+            pricing_rounds=sr1.pricing_rounds + sr2.pricing_rounds,
+            pricing_added_cols=sr1.pricing_added_cols + sr2.pricing_added_cols,
+            active_cols_final=sr2.active_cols_final,
+            active_nonbaseline_options=0,
+            solve_seconds=sr1.solve_seconds + sr2.solve_seconds,
+            peak_rss_mb=max(sr1.peak_rss_mb, sr2.peak_rss_mb),
+            dual_summary=sr1.dual_summary,
+            primal_bound=math.nan,
+            dual_bound=sr1.dual_bound,
+            optimality_gap=math.nan,
+            restricted_dual_obj=sr2.restricted_dual_obj,
+            primal_dual_gap=_combine_max_finite(sr1.primal_dual_gap, sr2.primal_dual_gap),
+            dual_feasibility_err=_combine_max_finite(sr1.dual_feasibility_err, sr2.dual_feasibility_err),
+            pricing_eta_max=_combine_max_finite(sr1.pricing_eta_max, sr2.pricing_eta_max),
+            phase1_primal_obj=sr2.phase1_primal_obj,
+            phase1_dual_lower_bound=sr2.phase1_dual_lower_bound,
+            primary_status=sr1.status,
+            secondary_status=sr2.status,
+            primary_objective_value=val1,
+            secondary_objective_value=val2_p2,
+            primary_lock_tol=lock_tol,
+            primary_lock_verified=lock_verified,
+            primary_dual_bound=sr1.dual_bound,
+            secondary_dual_bound=sr2.dual_bound,
+        )
+        return failed, ctx2
+
+    # Both stages succeeded and the primary objective lock is verified on Stage 2's reconstructed state!
+    both_certified = bool(sr1.pricing_certified and sr2.pricing_certified)
+    if sr1.status == "full_library_certified" and sr2.status == "full_library_certified":
+        combined_status = "full_library_certified"
+    elif both_certified and {sr1.status, sr2.status}.issubset({"full_library_certified", "full_library_gap_certified"}):
+        combined_status = "full_library_gap_certified"
+    elif "pricing_round_limit_reached" in (sr1.status, sr2.status):
+        combined_status = "pricing_round_limit_reached"
+    else:
+        combined_status = "restricted_optimal"
+
+    dual_sum_merged: dict[str, object] | None = None
+    if sr1.dual_summary is not None or sr2.dual_summary is not None:
+        dual_sum_merged = dict(sr1.dual_summary or {})
+        dual_sum_merged["stage2_dual_summary"] = sr2.dual_summary
+
+    p1_gap = max(0.0, val2_p1 - sr1.dual_bound) if math.isfinite(sr1.dual_bound) else math.nan
+
+    merged = RcotSolveResult(
+        status=combined_status,
+        objective_value=val2_p1,
+        xi_opt=sr2.xi_opt,
+        dF_primary=sr2.dF_primary,
+        dF_secondary=sr2.dF_secondary,
+        primary_stretch_opt=sr2.primary_stretch_opt,
+        reconstructed=sr2.reconstructed,
+        validation=sr2.validation,
+        lazy_cut_rounds=sr1.lazy_cut_rounds + sr2.lazy_cut_rounds,
+        lazy_cuts_added=sr1.lazy_cuts_added + sr2.lazy_cuts_added,
+        pricing_checked=bool(sr1.pricing_checked and sr2.pricing_checked),
+        pricing_certified=both_certified,
+        pricing_dual_check_err=_combine_max_finite(sr1.pricing_dual_check_err, sr2.pricing_dual_check_err),
+        pricing_min_reduced_cost=_combine_min_finite(sr1.pricing_min_reduced_cost, sr2.pricing_min_reduced_cost),
+        pricing_neg_rc_count=max(0, sr1.pricing_neg_rc_count) + max(0, sr2.pricing_neg_rc_count),
+        pricing_rounds=sr1.pricing_rounds + sr2.pricing_rounds,
+        pricing_added_cols=sr1.pricing_added_cols + sr2.pricing_added_cols,
+        active_cols_final=sr2.active_cols_final,
+        active_nonbaseline_options=sr2.active_nonbaseline_options,
+        solve_seconds=sr1.solve_seconds + sr2.solve_seconds,
+        peak_rss_mb=max(sr1.peak_rss_mb, sr2.peak_rss_mb),
+        dual_summary=dual_sum_merged,
+        primal_bound=val2_p1,
+        dual_bound=sr1.dual_bound,
+        optimality_gap=p1_gap,
+        restricted_dual_obj=sr1.restricted_dual_obj,
+        primal_dual_gap=_combine_max_finite(sr1.primal_dual_gap, sr2.primal_dual_gap),
+        dual_feasibility_err=_combine_max_finite(sr1.dual_feasibility_err, sr2.dual_feasibility_err),
+        pricing_eta_max=_combine_max_finite(sr1.pricing_eta_max, sr2.pricing_eta_max),
+        primary_status=sr1.status,
+        secondary_status=sr2.status,
+        primary_objective_value=val2_p1,
+        secondary_objective_value=val2_p2,
+        primary_lock_tol=lock_tol,
+        primary_lock_verified=True,
+        primary_dual_bound=sr1.dual_bound,
+        secondary_dual_bound=sr2.dual_bound,
+    )
+    return merged, ctx2
