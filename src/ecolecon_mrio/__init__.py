@@ -439,6 +439,7 @@ from .rcot import (
     RcotValidationReport,
     RcotValidationTolerances,
     build_column_lift_operator,
+    build_purchaser_final_use_operator,
     build_rcot_active_context,
     build_supplier_shares_and_fallback,
     build_uniform_final_use_operator,
@@ -458,6 +459,7 @@ from .rcot import (
     solve_lexicographic_rcot_lp,
     solve_rcot_lp,
     validate_rcot_solution,
+    verify_regional_consumption_floors,
 )
 
 __all__.extend([
@@ -473,6 +475,7 @@ __all__.extend([
     "RcotValidationReport",
     "RcotValidationTolerances",
     "build_column_lift_operator",
+    "build_purchaser_final_use_operator",
     "build_rcot_active_context",
     "build_supplier_shares_and_fallback",
     "build_uniform_final_use_operator",
@@ -493,5 +496,6 @@ __all__.extend([
     "solve_lexicographic_rcot_lp",
     "solve_rcot_lp",
     "validate_rcot_solution",
+    "verify_regional_consumption_floors",
 ])
 # /ecolecon-rcot-api

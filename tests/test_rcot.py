@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 
 import numpy as np
 import pytest
@@ -10,14 +11,17 @@ from scipy.sparse import csr_matrix
 import ecolecon_mrio.rcot as rcot_mod
 from ecolecon_mrio import (
     DEFAULT_RCOT_TOLERANCES,
+    PeerRecipeOption,
     RcotEnvelope,
     RcotLPProblemSpec,
     RcotModelInputs,
+    build_purchaser_final_use_operator,
     build_rcot_active_context,
     build_uniform_final_use_operator,
     certify_productivity_collatz_wielandt,
     exact_symmetric_multi_pressure_sda,
     expand_rcot_active_context,
+    expand_rcot_active_peers,
     is_valid_primal_optimum,
     reconstruct_rcot_state,
     run_linprog_highs,
@@ -26,6 +30,7 @@ from ecolecon_mrio import (
     solve_lexicographic_rcot_lp,
     solve_rcot_lp,
     validate_rcot_solution,
+    verify_regional_consumption_floors,
 )
 
 
@@ -1119,6 +1124,635 @@ def test_phase1_verifier_promotes_ambiguous_infeasible_and_fails_closed_on_feasi
     assert state_feas["calls"] >= 2
     assert sr_feas.status.startswith("solver_failed")
     assert sr_feas.reconstructed is None
+
+
+# ============================================================================
+# Figure 10 v5 Unified Model Adversarial Tests (R01, R02, R04, R05, R11, R12)
+# ============================================================================
+
+
+def _toy_v5_mrio(seed: int = 101) -> tuple[RcotModelInputs, RcotEnvelope, np.ndarray]:
+    """Build a small 3-region x 5-product v5 MRIO with purchaser-resolved Y0_adj_pos and directional recipe bounds."""
+    model_base, env_base = _toy_mrio(seed=seed)
+    n = model_base.x0.size
+    n_p = model_base.R.shape[0]
+    rng = np.random.default_rng(seed + 500)
+
+    # Construct purchaser-resolved ordinary positive flows (leaving product 4 unsupported: F0_adj_pos == 0 despite x0 > 0)
+    # and hold a signed negative inventory entry fixed on cell 2 so y0_bal[2] < y0_adj_pos[2] (tests Q2 Bug A & B!)
+    y_adj_pos = np.maximum(model_base.y0_bal, 0.0).copy()
+    row_prod = model_base.R.tocsc().indices
+    # Make product 3 have a signed negative fixed inventory on cell 3 (making y0_bal[3] < y0_adj_pos[3])
+    y_adj_pos[3] = y_adj_pos[3] + 25.0
+    # Make product 4 unsupported in ordinary final use (even though active producer cells exist!)
+    # Keep product 4 in model_base only via intermediate demand; adjust A0/y0_bal? Wait: keep x0 = (I-A0)^{-1} y0_bal!
+    # We keep y0_bal untouched so x0 = A0 x0 + y0_bal remains exact; on product 4 put all y0_bal into fixed inventories!
+    y_adj_pos[row_prod == 4] = 0.0
+    D_fin_p, F0_adj_pos, y0_ap, supported = build_purchaser_final_use_operator(y_adj_pos, model_base.R, model_base.x0)
+    assert supported[4] is np.False_ and np.all(supported[:4]) and np.all(supported[5:7])
+
+    # Directional recipe bounds h_plus, h_minus (P, N) with genuine directional asymmetry & zeros
+    dir_plus = np.zeros((n_p, n), dtype=np.float64)
+    dir_minus = np.zeros((n_p, n), dtype=np.float64)
+    for j in range(n):
+        if model_base.x0[j] <= 1.0e-12:
+            continue
+        dir_plus[:, j] = rng.uniform(0.02, 0.12, size=n_p)
+        dir_minus[:, j] = rng.uniform(0.02, 0.12, size=n_p)
+    # Force an explicit zero upper directional bound on input product 0 for cell 0
+    dir_plus[0, 0] = 0.0
+
+    model_v5 = replace(
+        model_base,
+        F0_pos=F0_adj_pos,
+        D_fin=D_fin_p,
+        y0_adj_pos=y0_ap,
+    )
+    H_all = float(env_base.H_F_primary + env_base.H_F_secondary) * 0.85
+    env_v5 = replace(
+        env_base,
+        H_F_all=H_all,
+        recipe_dir_plus=dir_plus,
+        recipe_dir_minus=dir_minus,
+    )
+    return model_v5, env_v5, supported
+
+
+def test_purchaser_final_use_operator_and_regional_floors_exact() -> None:
+    """Catches R02 defects: negative ordinary flows, inactive-cell activation, phantom VA on unsupported products,
+    false y1_admissible_ok rejection under negative fixed inventories, and regional consumption floor violations."""
+    from ecolecon_mrio import build_purchaser_final_use_operator, verify_regional_consumption_floors
+
+    model_v5, env_v5, supported = _toy_v5_mrio(seed=101)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+
+    # 1. Reject negative ordinary final use and inactive-cell positive ordinary final use
+    bad_neg = model_v5.y0_adj_pos.copy()
+    bad_neg[0] = -1.0
+    with pytest.raises(ValueError, match="negative"):
+        build_purchaser_final_use_operator(bad_neg, model_v5.R, model_v5.x0)
+
+    x0_with_inact = model_v5.x0.copy()
+    x0_with_inact[0] = 0.0
+    with pytest.raises(ValueError, match="Baseline-inactive"):
+        build_purchaser_final_use_operator(model_v5.y0_adj_pos, model_v5.R, x0_with_inact)
+
+    # 2. Verify D_fin unit column sums on supported products and strict zero on unsupported product 4
+    col_sums = np.asarray(model_v5.D_fin.sum(axis=0)).reshape(-1)
+    assert np.allclose(col_sums[supported], 1.0, atol=1.0e-12)
+    assert col_sums[4] == 0.0
+
+    # 3. Verify max_va CANNOT fabricate phantom VA on unsupported product 4 (f_4 must stay strictly 0)
+    #    AND verify y0_adj_pos admissibility passes even when negative fixed inventories make y1[3] < y0_bal[3]!
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    act_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_act = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, act_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model_v5, active_cols=act_cols, W_act=W_act, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    # Force product 3 (whose cell 3 has y0_bal[3] = y0_adj_pos[3] - 25) to contract down into negative y1[3]
+    spec_va = RcotLPProblemSpec(
+        objective="max_va", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=False, allow_secondary_fd=True, stretch_mode="common_epigraph",
+        common_stretch_cap=1.0,
+    )
+    sr_va, _ = solve_rcot_lp(model_v5, ctx, env_v5, spec_va, enable_pricing=False, workers=2)
+    assert is_valid_primal_optimum(sr_va.status)
+    assert sr_va.reconstructed is not None
+    assert sr_va.validation is not None and sr_va.validation.passed
+    assert abs(sr_va.reconstructed.dF_all[4]) <= 1.0e-12  # unsupported product strictly frozen!
+    assert sr_va.reconstructed.va_col_residual_error <= 1.0e-6  # independent column-residual VA identity!
+    assert sr_va.reconstructed.max_fixed_y_drift <= 1.0e-9
+
+    # Test contracting product 3 so y1[3] < 0 while y1_adj_pos[3] >= 0 still passes y1_admissible_ok!
+    spec_min3 = RcotLPProblemSpec(
+        objective="min_product_fd", objective_product_idx=3,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=False, allow_secondary_fd=True, stretch_mode="common_epigraph",
+        common_stretch_cap=5.0,
+    )
+    sr_m3, _ = solve_rcot_lp(model_v5, ctx, env_v5, spec_min3, enable_pricing=False, workers=2)
+    assert is_valid_primal_optimum(sr_m3.status)
+    assert sr_m3.reconstructed is not None
+    assert sr_m3.validation is not None and sr_m3.validation.passed
+    assert sr_m3.reconstructed.min_y1_adj_pos >= -1.0e-6
+
+    # 4. Regional consumption floor verification (catches regional deterioration and reports vacuous floors)
+    F0_cons_pr = np.zeros((n_p, 3), dtype=np.float64)
+    F0_cons_pr[0] = [10.0, 20.0, 0.0]
+    F0_cons_pr[1] = [5.0, 5.0, 5.0]
+    F0_cons_pr[2] = [15.0, 0.0, 10.0]
+    F0_cons_pr[3] = [30.0, 10.0, 5.0]
+    F0_cons_pr[5] = [8.0, 8.0, 8.0]
+    F0_cons_pr[6] = [12.0, 6.0, 4.0]
+    prot_mask = np.zeros(n_p, dtype=bool)
+    prot_mask[2] = True
+    prot_mask[4] = True  # vacuous
+    dF_ok = np.zeros(n_p, dtype=np.float64)
+    dF_ok[:4] = [1.0, -1.0, 2.0, -5.0]
+    ok_rep = verify_regional_consumption_floors(F0_cons_pr, model_v5.F0_pos, dF_ok, prot_mask)
+    assert ok_rep["passed"] is True
+    assert ok_rep["vacuous_protected_products"] == [4]
+    assert ok_rep["min_regional_change"] > 0.0
+    dF_bad = np.zeros(n_p, dtype=np.float64)
+    dF_bad[:3] = [1.0, -1.0, -4.0]
+    bad_rep = verify_regional_consumption_floors(F0_cons_pr, model_v5.F0_pos, dF_bad, prot_mask)
+    assert bad_rep["passed"] is False
+    assert bad_rep["violated_pairs_count"] == 2  # regions 0 and 2 for product 2
+
+
+def test_common_stretch_epigraph_zero_handling_and_all_group_cap() -> None:
+    """Catches R04 defects: hidden 5x/1x caps, 1e-9 zero-bound escape, missing all-product aggregate cap,
+    and pos/0 != inf in realized D(f)."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=107)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    # Large target that forces D > 6.0 (proving NO hidden 5x rung or 1x non-strict cap!)
+    rhs = np.array([+0.20 * X0_p[0], -0.15 * X0_p[1]], dtype=np.float64)
+
+    # Set increase-only on prod 0 (F_minus[0]=0), decrease-only on prod 1 (F_plus[1]=0),
+    # zero-history on prod 2 (F_plus[2]=F_minus[2]=0), and tight H_F_all so all_aggregate binds!
+    F_plus = env_v5.F_plus.copy()
+    F_minus = env_v5.F_minus.copy()
+    F_plus[0] = 0.025 * X0_p[0]
+    F_minus[0] = 0.0
+    F_plus[1] = 0.0
+    F_minus[1] = 0.025 * X0_p[1]
+    F_plus[2] = 0.0
+    F_minus[2] = 0.0
+    F_plus[3] = 500.0
+    F_minus[3] = 500.0
+    env_tight_all = replace(
+        env_v5,
+        F_plus=F_plus,
+        F_minus=F_minus,
+        H_F_primary=5000.0,
+        H_F_secondary=5000.0,
+        H_F_all=0.02 * (X0_p[0] + X0_p[1]),  # strictly tighter than H_F_primary + H_F_secondary!
+    )
+    act_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_act = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, act_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model_v5, active_cols=act_cols, W_act=W_act, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=False, allow_secondary_fd=True, stretch_mode="common_epigraph",
+    )
+    sr, _ = solve_rcot_lp(model_v5, ctx, env_tight_all, spec, enable_pricing=False, workers=2)
+    assert is_valid_primal_optimum(sr.status)
+    assert sr.reconstructed is not None
+    assert sr.validation is not None and sr.validation.passed
+    rec = sr.reconstructed
+    # Must exceed 5x without hitting any hidden cap, obey zero-history freeze on prod 2,
+    # and bind on all_aggregate!
+    assert rec.common_stretch_realized > 5.0
+    assert abs(rec.dF_all[2]) <= 1.0e-12
+    assert rec.dF_all[0] >= -1.0e-9 and rec.dF_all[1] <= 1.0e-9
+    assert rec.binding_common_component == "all_aggregate"
+    assert abs(rec.common_stretch_realized - rec.all_agg_ratio) <= 1.0e-6
+    assert abs(sr.objective_value - rec.common_stretch_realized) <= 1.0e-6
+    # Fixed-recipe dual bound must be audited (not NaN) and match primal!
+    assert np.isfinite(sr.dual_bound)
+    assert abs(sr.dual_bound - sr.primal_bound) <= 1.0e-5
+
+    # Verify pos/0 == inf on independent reconstruction when an unpermitted direction moves
+    bad_dF_s = sr.dF_secondary.copy()
+    bad_dF_s[0] = 1.0  # product 2 has F_plus[2] == 0
+    rec_bad = reconstruct_rcot_state(
+        model_v5, ctx, env_tight_all,
+        xi_opt=sr.xi_opt, dF_primary=sr.dF_primary, dF_secondary=bad_dF_s,
+        target_matrix=C_tgt, target_rhs=rhs,
+    )
+    assert math.isinf(rec_bad.common_stretch_realized)
+
+
+def test_directional_recipe_bounds_x1_dependence_and_mixture_cancellation() -> None:
+    """Catches R05 defects: missing signed directional rows (including h==0), x0-instead-of-x1 scaling,
+    hidden 10% nu cap, and failure to distinguish directional cancellation from gross L1 turnover."""
+    # Exact hand-constructed 1-region, 3-product economy with 2 engineered peer options on cell 0:
+    # Peer A: db = [0, +0.10, -0.10] (ell = 0.20, lowers pressure)
+    # Peer B: db = [0, -0.10, +0.10] (ell = 0.20, slightly raises pressure)
+    A0 = csr_matrix(np.array([
+        [0.10, 0.05, 0.05],
+        [0.20, 0.10, 0.05],
+        [0.20, 0.05, 0.10],
+    ], dtype=np.float64))
+    R = csr_matrix(np.eye(3, dtype=np.float64))
+    B0 = (R @ A0).toarray()
+    y0 = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    x0, ok, _ = solve_leontief_sparse(A0, y0)
+    assert ok
+    D_fin, F0, y0_ap, _ = build_purchaser_final_use_operator(y0, R, x0)
+    # Product 1 has high GHG intensity (10.0), product 2 has low GHG intensity (1.0)
+    P_int = np.array([[1.0, 10.0, 1.0]], dtype=np.float64)
+    W_pr = solve_adjoint_leontief_parallel(A0, P_int.T, workers=1)
+    model = RcotModelInputs(
+        R=R, A0=A0, B0=B0, x0=x0, y0_bal=y0, F0_pos=F0, D_fin=D_fin,
+        pressure_intensities=P_int, pressure_names=("ghg",),
+        baseline_pressure_totals=P_int @ x0,
+        frozen_zero_mask=np.zeros(3, dtype=bool),
+        excluded_recipe_prod_mask=np.array([False, True, True], dtype=bool),
+        cell_labels=("R0:P0", "R0:P1", "R0:P2"),
+        W_pressures=W_pr, W_frozen=np.zeros((3, 0), dtype=np.float64),
+        y0_adj_pos=y0_ap,
+    )
+    prim_mask = np.array([True, False, False], dtype=bool)
+    C_tgt = csr_matrix(np.array([[1.0, 0.0, 0.0]], dtype=np.float64))
+    W_tgt = solve_adjoint_leontief_parallel(A0, C_tgt.T.toarray(), workers=1)
+    # Expand cell 0 by +50% so x1[0] = 1.5 * x0[0] (exposing x1 vs x0 dependence!)
+    rhs = np.array([0.50 * x0[0]], dtype=np.float64)
+    x1_target_0 = 1.50 * x0[0]
+
+    # Build active context on cell 0 and inject exact Peer A (db=[0,-0.10,+0.10], lowers GHG!) and Peer B (db=[0,+0.10,-0.10])
+    W_act = solve_adjoint_leontief_parallel(A0, np.eye(3)[:, [0]], workers=1)
+    ctx_empty = build_rcot_active_context(
+        model, active_cols=np.array([0], dtype=np.int64), W_act=W_act,
+        primary_product_mask=prim_mask, min_peer_output=1e9, min_nonzero_inputs=1,
+    )
+    pA = PeerRecipeOption(
+        col_j=0, act_pos=0, peer_col=10, source_label="peerA_clean",
+        b_col=B0[:, 0] + np.array([0.0, -0.10, +0.10]),
+        db_col=np.array([0.0, -0.10, +0.10]),
+        recipe_l1_dist=0.20, pressure_intensities=P_int[:, 0].copy(),
+    )
+    pB = PeerRecipeOption(
+        col_j=0, act_pos=0, peer_col=11, source_label="peerB_dirty",
+        b_col=B0[:, 0] + np.array([0.0, +0.10, -0.10]),
+        db_col=np.array([0.0, +0.10, -0.10]),
+        recipe_l1_dist=0.20, pressure_intensities=P_int[:, 0].copy(),
+    )
+    ctx_empty._peer_cache[0] = (pA, pB)
+    ctx = expand_rcot_active_peers(model, ctx_empty, [(0, 10), (0, 11)], workers=1)
+
+    # Case 1: h_minus[1, 0] = 0.04, h_plus[2, 0] = 0.04, delta_hist[0] = 0.20 (fits L1 up to 100% adoption,
+    #         while directional bound caps Peer A at 0.04 / 0.10 = 40% of x1[0] — exceeding 10% AND scaling with x1[0]!)
+    dir_p = np.full((3, 3), 0.20, dtype=np.float64)
+    dir_m = np.full((3, 3), 0.20, dtype=np.float64)
+    dir_m[1, 0] = 0.04
+    dir_p[2, 0] = 0.04
+    env = RcotEnvelope(
+        F_plus=np.array([500.0, 500.0, 500.0]), F_minus=np.array([500.0, 500.0, 500.0]),
+        H_F_primary=500.0, H_F_secondary=500.0, H_F_all=500.0,
+        H_rec_all=1.0e5, delta_hist=np.array([0.20, 0.0, 0.0]),
+        recipe_dir_plus=dir_p, recipe_dir_minus=dir_m,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=False, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=10.0,
+        use_directional_recipe_bounds=True,
+    )
+    sr, _ = solve_rcot_lp(model, ctx, env, spec, enable_pricing=False, workers=1)
+    assert is_valid_primal_optimum(sr.status)
+    assert sr.reconstructed is not None and sr.validation is not None and sr.validation.passed
+    # Exact analytical adoption: xi_A = (0.04 / 0.10) * x1[0] = 0.40 * x1_target_0 (strictly > 0.40 * x0[0] and > 0.10 * x1[0]!)
+    assert abs(sr.xi_opt[0] - 0.40 * x1_target_0) < 1.0e-5
+    assert sr.xi_opt[0] > 0.40 * x0[0] + 10.0  # proves x1 dependence, NOT x0!
+
+    # Case 2: Zero upper directional bound h_plus[2, 0] == 0.0 blocks Peer A completely even though L1 fits!
+    dir_p_zero = dir_p.copy()
+    dir_p_zero[2, 0] = 0.0
+    env_zero = replace(env, recipe_dir_plus=dir_p_zero)
+    sr_z, _ = solve_rcot_lp(model, ctx, env_zero, spec, enable_pricing=False, workers=1)
+    assert is_valid_primal_optimum(sr_z.status)
+    assert sr_z.validation is not None and sr_z.validation.passed
+    assert sr_z.xi_opt[0] <= 1.0e-7  # blocked by h_plus[2, 0] == 0.0!
+    assert sr_z.objective_value > sr.objective_value + 1.0  # worse GHG without Peer A!
+
+    # Case 3: Mixture cancellation (xi_A = xi_B) satisfies h_plus[2,0] = h_minus[1,0] = 0 YET is caught by gross local h_j!
+    # Verify independent validator rejects a fake state with xi_A = xi_B exceeding delta_hist * x1
+    env_tiny_h = replace(env_zero, delta_hist=np.array([0.05, 0.0, 0.0]))
+    xi_cancel = np.array([0.30 * x1_target_0, 0.30 * x1_target_0], dtype=np.float64)  # net db = 0, gross L1 = 0.12*x1 > 0.05*x1!
+    rec_c = reconstruct_rcot_state(
+        model, ctx, env_tiny_h,
+        xi_opt=xi_cancel, dF_primary=sr_z.dF_primary, dF_secondary=sr_z.dF_secondary,
+        target_matrix=C_tgt, target_rhs=rhs,
+    )
+    assert rec_c.max_dir_recipe_violation <= 1.0e-9  # directional net change is identically zero!
+    rep_c = validate_rcot_solution(
+        model, ctx, env_tiny_h, rec_c, spec,
+        xi_opt=xi_cancel, dF_primary=sr_z.dF_primary, dF_secondary=sr_z.dF_secondary,
+        primary_stretch_opt=0.0, lp_obj_reconstructed_units=float(rec_c.delta_pressures[0]),
+    )
+    assert rep_c.passed is False
+    assert "recipe_bounds_ok" in rep_c.failed_checks  # caught by gross local limit!
+
+
+def test_frozen_delta_x_mask_per_row_scaling_and_pricing() -> None:
+    """Catches R01/R06/R11 defects: phantom extraction leak from unscaled tiny-output frozen_delta_x row,
+    missing per-row adjoint scaling in pricing, and missing cell-relative frozen_dx validation."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=113)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    # Pick one active non-target cell (say cell 14 = region 2, product 4) and freeze Delta x_14 = 0
+    frdx_mask = np.zeros(n, dtype=bool)
+    frdx_mask[14] = True
+    model_fr = replace(model_v5, frozen_delta_x_mask=frdx_mask)
+
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_fr.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_fr.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_fr.R.dot(model_fr.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+
+    seed_cols = np.array([0, 1], dtype=np.int64)
+    W_seed = solve_adjoint_leontief_parallel(model_fr.A0, np.eye(n)[:, seed_cols], workers=2)
+    ctx_seed = build_rcot_active_context(
+        model_fr, active_cols=seed_cols, W_act=W_seed, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2, initial_peers_per_col=1,
+    )
+    spec = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+    sr, _ = solve_rcot_lp(model_fr, ctx_seed, env_v5, spec, enable_pricing=True, max_pricing_rounds=20, workers=2)
+    assert sr.status == "full_library_certified"
+    assert sr.pricing_dual_check_err < 1.0e-7
+    assert sr.reconstructed is not None and sr.validation is not None and sr.validation.passed
+    assert sr.validation.checks.get("frozen_dx_ok") is True
+    assert sr.reconstructed.max_rel_frozen_dx <= DEFAULT_RCOT_TOLERANCES.frozen_dx_abs_frac
+    assert abs(sr.reconstructed.dx[14]) <= 1.0e-7
+
+
+def test_complete_v5_pricing_and_bounds_against_explicit_full_lp() -> None:
+    """Catches R11/R12 defects across ALL 6 v5 objectives (min_common_stretch, min_recipe_turnover,
+    min_pressure, max_va, max_tau, Phase-I): directional dual sign/double-count bugs, broken Lagrangian
+    shortcut, omitted peers introducing new directional rows, and silent primal clipping."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=127)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.04 * X0_p[0], -0.04 * X0_p[1]], dtype=np.float64)
+
+    all_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_full = build_rcot_active_context(
+        model_v5, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    seed_cols = np.array([0, 1], dtype=np.int64)
+    W_seed = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, seed_cols], workers=2)
+    ctx_seed = build_rcot_active_context(
+        model_v5, active_cols=seed_cols, W_act=W_seed, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2, initial_peers_per_col=1,
+    )
+
+    specs: list[tuple[str, RcotLPProblemSpec]] = [
+        ("min", RcotLPProblemSpec(
+            objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+            stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+        )),
+        ("min", RcotLPProblemSpec(
+            objective="min_recipe_turnover", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+            stretch_mode="common_epigraph", common_stretch_cap=1.5, use_directional_recipe_bounds=True,
+        )),
+        ("min", RcotLPProblemSpec(
+            objective="min_pressure", objective_pressure_idx=0, target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+            stretch_mode="common_epigraph", common_stretch_cap=1.5, use_directional_recipe_bounds=True,
+            pressure_upper_bounds={1: 0.0},
+        )),
+        ("max", RcotLPProblemSpec(
+            objective="max_va", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+            stretch_mode="common_epigraph", common_stretch_cap=1.5, use_directional_recipe_bounds=True,
+        )),
+        ("max", RcotLPProblemSpec(
+            objective="max_tau", target_matrix=C_tgt, target_rhs=rhs * 3.0, W_targets=W_tgt,
+            allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+            stretch_mode="common_epigraph", common_stretch_cap=1.0, use_directional_recipe_bounds=True,
+        )),
+    ]
+
+    for sense, sp in specs:
+        sr_explicit, _ = solve_rcot_lp(model_v5, ctx_full, env_v5, sp, enable_pricing=False, workers=2)
+        assert is_valid_primal_optimum(sr_explicit.status), f"explicit full LP failed for {sp.objective}: {sr_explicit.status}"
+
+        # Restricted 0-round pricing must produce a valid dual bound bracketing the explicit full-LP optimum!
+        sr_0, _ = solve_rcot_lp(model_v5, ctx_seed, env_v5, sp, enable_pricing=True, max_pricing_rounds=0, workers=2)
+        assert sr_0.pricing_dual_check_err < 1.0e-6, f"active dual check failed for {sp.objective}: {sr_0.pricing_dual_check_err}"
+        assert np.isfinite(sr_0.dual_bound), f"missing dual bound for {sp.objective}"
+        if sense == "min":
+            assert sr_0.dual_bound <= sr_explicit.objective_value + 1.0e-5, f"invalid min dual bound for {sp.objective}"
+            assert sr_explicit.objective_value <= sr_0.primal_bound + 1.0e-5
+        else:
+            assert sr_0.primal_bound <= sr_explicit.objective_value + 1.0e-5
+            assert sr_explicit.objective_value <= sr_0.dual_bound + 1.0e-5, f"invalid max dual bound for {sp.objective}"
+
+        # Full peer-level CG must converge to explicit full-LP optimum and certify!
+        sr_cg, _ = solve_rcot_lp(
+            model_v5, ctx_seed, env_v5, sp,
+            enable_pricing=True, max_pricing_rounds=25, pricing_batch_size=4, pricing_mode="peer", workers=2,
+        )
+        assert sr_cg.status == "full_library_certified", f"CG failed to certify {sp.objective}: {sr_cg.status}"
+        assert sr_cg.validation is not None and sr_cg.validation.passed
+        assert abs(sr_cg.objective_value - sr_explicit.objective_value) < 1.0e-5
+        assert sr_cg.internal_lp_solves >= 1 and sr_cg.internal_pricing_evals >= 1
+
+    # Phase-I full-library infeasibility under directional recipe bounds
+    sp_inf = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+        pressure_upper_bounds={0: -1.0e9},
+    )
+    sr_inf, _ = solve_rcot_lp(model_v5, ctx_seed, env_v5, sp_inf, enable_pricing=True, max_pricing_rounds=10, workers=2)
+    assert sr_inf.status == "infeasible_full_library_certified"
+    assert sr_inf.phase1_dual_lower_bound > 1.0e-7
+    assert sr_inf.internal_phase1_solves >= 1
+
+
+def test_zero_distance_improving_peer_invalidates_eta_bound_and_enters() -> None:
+    """Catches R11 zero-distance bug: an omitted peer with ell == 0 and negative reduced cost
+    (e.g. lower direct intensity under co-movement) MUST set eta = inf and dual_bound = NaN rather
+    than fabricating a finite bound via 1e-12 denominator, then enter explicitly on the next CG round."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=131)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.03 * X0_p[0], -0.03 * X0_p[1]], dtype=np.float64)
+
+    seed_cols = np.array([0], dtype=np.int64)
+    W_seed = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, seed_cols], workers=2)
+    ctx = build_rcot_active_context(
+        model_v5, active_cols=seed_cols, W_act=W_seed, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2, comove_direct_intensities=True, initial_peers_per_col=1,
+    )
+    # Inject a zero-distance peer on active cell 0 with strictly lower direct GHG intensity!
+    zero_peer = PeerRecipeOption(
+        col_j=0, act_pos=0, peer_col=999, source_label="zero_dist_cleaner",
+        b_col=model_v5.B0[:, 0].copy(),
+        db_col=np.zeros(n_p, dtype=np.float64),
+        recipe_l1_dist=0.0,
+        pressure_intensities=model_v5.pressure_intensities[:, 0] * 0.1,
+    )
+    existing_0 = tuple(ctx._peer_cache.get(0, ()))
+    ctx._peer_cache[0] = existing_0 + (zero_peer,)
+    ctx._peer_mat_cache.pop(0, None)
+
+    spec = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=1.5, use_directional_recipe_bounds=True,
+    )
+    sr_0, _ = solve_rcot_lp(
+        model_v5, ctx, env_v5, spec,
+        enable_pricing=True, max_pricing_rounds=0, lagrangian_dual_iters=0, workers=2,
+    )
+    assert math.isinf(sr_0.pricing_eta_max)
+    assert math.isnan(sr_0.dual_bound)
+    assert sr_0.pricing_certified is False
+
+    # Now allow CG to enter the zero-distance peer explicitly and certify!
+    sr_cg, ctx_cg = solve_rcot_lp(
+        model_v5, ctx, env_v5, spec,
+        enable_pricing=True, max_pricing_rounds=15, pricing_batch_size=4, pricing_mode="peer", workers=2,
+    )
+    assert any(o.peer_col == 999 for o in ctx_cg.flat_peers)
+    assert sr_cg.status == "full_library_certified"
+    assert sr_cg.objective_value < sr_0.objective_value - 1.0
+
+
+def test_generalized_lexicographic_v5_pairs_and_separated_bounds() -> None:
+    """Catches R07-R10/R11 lex defects: Panel A (min D -> min T), Panel B/C (min D -> min pressure with Stage-1
+    reuse), 1x Anchor (min pressure -> min D), separated Stage 1/2 dual bounds, and trivial zero-recipe skip."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=137)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.03 * X0_p[0], -0.03 * X0_p[1]], dtype=np.float64)
+
+    all_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_full = build_rcot_active_context(
+        model_v5, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+
+    # 1. Panel A (Regime D): min_common_stretch -> min_recipe_turnover
+    sp_a = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+    sr_a, _ = solve_lexicographic_rcot_lp(
+        model_v5, ctx_full, env_v5, sp_a,
+        secondary_objective="min_recipe_turnover", enable_pricing=True, max_pricing_rounds=5, workers=2,
+    )
+    assert sr_a.status == "full_library_certified"
+    assert sr_a.primary_lock_verified is True
+    assert sr_a.primary_lock_tol < 1.0e-5  # dimensionless lock tol, NOT 1e-4!
+    assert np.isfinite(sr_a.primary_dual_bound) and np.isfinite(sr_a.secondary_dual_bound)
+    assert sr_a.secondary_certified_conditional_on_lock is True
+    assert sr_a.internal_lp_solves >= 2
+
+    # 1b. Panel A (Regime C fixed recipes): trivial zero-recipe Stage-2 skip
+    sr_ac, _ = solve_lexicographic_rcot_lp(
+        model_v5, ctx_full, env_v5, replace(sp_a, allow_recipes=False),
+        secondary_objective="min_recipe_turnover", enable_pricing=False, workers=2,
+    )
+    assert sr_ac.secondary_status == "trivial_zero_recipe"
+    assert sr_ac.secondary_objective_value == 0.0
+
+    # 2. Panel B1: min_common_stretch -> min_pressure (GHG) WITH Stage-1 reuse from Panel A
+    sp_b = replace(sp_a, pressure_upper_bounds={1: 1.0e9})
+    sr_b_reused, _ = solve_lexicographic_rcot_lp(
+        model_v5, ctx_full, env_v5, sp_b,
+        secondary_objective="min_pressure", secondary_pressure_idx=0,
+        stage1_result=sr_a, enable_pricing=True, max_pricing_rounds=5, workers=2,
+    )
+    assert sr_b_reused.status == "full_library_certified"
+    assert sr_b_reused.primary_lock_verified is True
+    assert sr_b_reused.reconstructed is not None
+    # Secondary GHG optimization on the locked min-D face must be <= Panel A's GHG!
+    assert sr_a.reconstructed is not None
+    assert sr_b_reused.reconstructed.delta_pressures[0] <= sr_a.reconstructed.delta_pressures[0] + 1.0e-4
+
+    # 3. Panel B1 1x Anchor: min_pressure (GHG) at D <= 1 -> min_common_stretch
+    sp_1x = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=1.0, use_directional_recipe_bounds=True,
+    )
+    sr_1x, _ = solve_lexicographic_rcot_lp(
+        model_v5, ctx_full, env_v5, sp_1x,
+        secondary_objective="min_common_stretch", enable_pricing=True, max_pricing_rounds=5, workers=2,
+    )
+    assert sr_1x.status == "full_library_certified"
+    assert sr_1x.primary_lock_verified is True
+    assert sr_1x.reconstructed is not None
+    assert sr_1x.reconstructed.common_stretch_realized <= 1.0 + 1.0e-5
+
+
+def test_inconsistent_dual_bound_fails_closed_without_primal_clipping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches R11 silent primal-clipping defect: if restricted dual objective exceeds primal beyond
+    tolerance (broken/corrupted dual), solve_rcot_lp MUST return NaN dual_bound and pricing_certified=False
+    rather than clipping dual_bound to primal_bound."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=149)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.03 * X0_p[0], -0.03 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_full = build_rcot_active_context(
+        model_v5, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+    orig_audit = rcot_mod.reconstruct_highs_dual_audit
+
+    def _corrupt_dual(*args, **kwargs):
+        d_obj, pd_gap, d_feas = orig_audit(*args, **kwargs)
+        return d_obj + 5.0, pd_gap, d_feas  # invalid dual strictly above primal!
+
+    monkeypatch.setattr(rcot_mod, "reconstruct_highs_dual_audit", _corrupt_dual)
+    sr, _ = solve_rcot_lp(model_v5, ctx_full, env_v5, sp, enable_pricing=True, max_pricing_rounds=0, workers=2)
+    assert math.isnan(sr.dual_bound)
+    assert sr.pricing_certified is False
+
+
 
 
 
