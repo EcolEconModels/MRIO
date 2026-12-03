@@ -1753,6 +1753,71 @@ def test_inconsistent_dual_bound_fails_closed_without_primal_clipping(monkeypatc
     assert sr.pricing_certified is False
 
 
+def test_legacy_scalarized_pressure_excluded_from_full_library_certification() -> None:
+    """Catches legacy AUGMECON scalarized-pressure certification bypass: augmecon_eps > 0 MUST NOT
+    claim full_library_certified or pricing_certified=True."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=151)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_full = build_rcot_active_context(
+        model_v5, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp_scal = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0, secondary_pressure_idx=1, augmecon_eps=1.0e-3,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=2.0,
+    )
+    sr, _ = solve_rcot_lp(model_v5, ctx_full, env_v5, sp_scal, enable_pricing=True, max_pricing_rounds=0, workers=1)
+    assert sr.pricing_certified is False
+    assert sr.status == "restricted_optimal"
+
+
+def test_rcot_without_large_matrices_releases_a1_b1_preserving_metrics() -> None:
+    """Verifies memory-light stripping releases A1/B1/pressure_intensities_1 while retaining x1, dF, and validation."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=157)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model_v5.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model_v5.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_full = build_rcot_active_context(
+        model_v5, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+    sr, _ = solve_rcot_lp(model_v5, ctx_full, env_v5, sp, enable_pricing=False, workers=1)
+    assert sr.reconstructed is not None and sr.reconstructed.A1 is not None and sr.reconstructed.B1 is not None
+    sr_slim = sr.without_large_matrices()
+    assert sr_slim.reconstructed is not None
+    assert sr_slim.reconstructed.A1 is None
+    assert sr_slim.reconstructed.B1 is None
+    assert sr_slim.reconstructed.pressure_intensities_1 is None
+    assert np.array_equal(sr_slim.reconstructed.x1, sr.reconstructed.x1)
+    assert np.array_equal(sr_slim.reconstructed.dF_all, sr.reconstructed.dF_all)
+    assert math.isclose(sr_slim.reconstructed.common_stretch_realized, sr.reconstructed.common_stretch_realized, abs_tol=1e-12)
+    assert sr_slim.validation is not None and sr_slim.validation.passed
+
+
+
 
 
 

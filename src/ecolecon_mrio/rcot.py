@@ -253,13 +253,13 @@ class RcotLPProblemSpec:
 class RcotReconstructedState:
     """Exact full-dimension N-cell forward reconstruction with separated certificates."""
 
-    A1: csr_matrix
-    B1: np.ndarray
+    A1: csr_matrix | None
+    B1: np.ndarray | None
     x1: np.ndarray
     y1: np.ndarray
     dx: np.ndarray
     dF_all: np.ndarray
-    pressure_intensities_1: np.ndarray   # (n_pressures, N)
+    pressure_intensities_1: np.ndarray | None   # (n_pressures, N) when retained; None after strip_large_matrices()
     delta_pressures: np.ndarray          # (n_pressures,)
     va_change_frac: float
     lambda_rec_realized: float
@@ -298,6 +298,10 @@ class RcotReconstructedState:
     max_rel_frozen_dx: float = 0.0
     max_dir_recipe_violation: float = 0.0
     tau_realized: float = math.nan
+
+    def strip_large_matrices(self) -> RcotReconstructedState:
+        """Return a memory-light copy dropping full ``A1``, ``B1``, and ``pressure_intensities_1``."""
+        return replace(self, A1=None, B1=None, pressure_intensities_1=None)
 
 
 @dataclass(frozen=True)
@@ -367,6 +371,12 @@ class RcotSolveResult:
     internal_lp_solves: int = 0
     internal_phase1_solves: int = 0
     internal_pricing_evals: int = 0
+
+    def without_large_matrices(self) -> RcotSolveResult:
+        """Return a memory-light copy retaining ``(dF, xi, x1)``, bounds, and validation without ``A1``/``B1``."""
+        if self.reconstructed is None:
+            return self
+        return replace(self, reconstructed=self.reconstructed.strip_large_matrices())
 
 
 # ============================================================================
@@ -4390,24 +4400,30 @@ def solve_rcot_lp(
                     and spec.secondary_pressure_idx is not None
                     and spec.augmecon_eps > 0.0
                 )
-                gap_certified = True if scalarized_press else (math.isfinite(optimality_gap) and optimality_gap <= cert_gap_tol)
-                target_gap_tol = pricing_gap_abs_tol + pricing_gap_rel_tol * max(1.0, abs(primal_bound))
-                if neg_cnt == 0 and gap_certified:
-                    pricing_certified = True
-                elif has_gap_target and (not scalarized_press) and math.isfinite(optimality_gap) and optimality_gap <= target_gap_tol:
-                    pricing_certified = True
-                    gap_certified_stop = True
-                elif pricing_rounds < max_pricing_rounds:
-                    pool = cands if cands else eta_cands
-                    if pool:
-                        cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
-                        if n_added > 0:
-                            pricing_added += n_added
-                            pricing_rounds += 1
-                            continue
+                # Explicitly exclude legacy scalarized AUGMECON objectives from full-library
+                # certification so they can never bypass quantitative optimality-gap proof.
+                if scalarized_press:
+                    gap_certified = False
                     pricing_certified = False
                 else:
-                    pricing_certified = False
+                    gap_certified = bool(math.isfinite(optimality_gap) and optimality_gap <= cert_gap_tol)
+                    target_gap_tol = pricing_gap_abs_tol + pricing_gap_rel_tol * max(1.0, abs(primal_bound))
+                    if neg_cnt == 0 and gap_certified:
+                        pricing_certified = True
+                    elif has_gap_target and math.isfinite(optimality_gap) and optimality_gap <= target_gap_tol:
+                        pricing_certified = True
+                        gap_certified_stop = True
+                    elif pricing_rounds < max_pricing_rounds:
+                        pool = cands if cands else eta_cands
+                        if pool:
+                            cur_ctx, n_added = _expand_from_pool(cur_ctx, pool)
+                            if n_added > 0:
+                                pricing_added += n_added
+                                pricing_rounds += 1
+                                continue
+                        pricing_certified = False
+                    else:
+                        pricing_certified = False
             else:
                 pricing_certified = False
 
@@ -4432,7 +4448,15 @@ def solve_rcot_lp(
             final_status = "validation_failed"
             pricing_certified = False
         elif enable_pricing and use_rec:
-            if pricing_certified:
+            scalarized_excl = (
+                spec.objective == "min_pressure"
+                and spec.secondary_pressure_idx is not None
+                and spec.augmecon_eps > 0.0
+            )
+            if scalarized_excl:
+                pricing_certified = False
+                final_status = "restricted_optimal"
+            elif pricing_certified:
                 final_status = "full_library_gap_certified" if gap_certified_stop else "full_library_certified"
             elif pricing_checked and math.isfinite(pricing_dual_err) and pricing_dual_err <= tols.pricing_dual_check_tol:
                 final_status = "pricing_round_limit_reached"
