@@ -1817,6 +1817,55 @@ def test_rcot_without_large_matrices_releases_a1_b1_preserving_metrics() -> None
     assert sr_slim.validation is not None and sr_slim.validation.passed
 
 
+def test_scaled_directional_rows_frozen_dx_w_adjoint_and_lazy_cuts_preserve_exact_pricing() -> None:
+    """Verifies per-row scaling of directional rows, frozen_dx W_frdx adjoint split, and lazy cuts preserve exact dual pricing."""
+    model_v5, env_v5, _ = _toy_v5_mrio(seed=163)
+    n = model_v5.x0.size
+    n_p = model_v5.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model_v5.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_v5.A0, C_tgt.T.toarray(), workers=2)
+    X0_p = np.asarray(model_v5.R.dot(model_v5.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+
+    # Freeze one positive non-target cell (testing W_frdx adjoint split + row scaling * 1e-4)
+    # and force zero upper directional allowance h+ = 0 on one product so directional rows bind tightly.
+    frdx_mask = np.zeros(n, dtype=bool)
+    frdx_cell = int(np.flatnonzero(model_v5.x0 > 1.0)[n // 2])
+    frdx_mask[frdx_cell] = True
+    E_frdx = np.zeros((n, 1), dtype=np.float64)
+    E_frdx[frdx_cell, 0] = 1.0
+    W_frdx = solve_adjoint_leontief_parallel(model_v5.A0, E_frdx, workers=1)
+    model_fr = replace(model_v5, frozen_delta_x_mask=frdx_mask, W_frozen_dx=W_frdx)
+
+    hp_tight = env_v5.recipe_dir_plus.copy()
+    hp_tight[0, :] = 0.0  # force zero-allowance upper directional rows!
+    env_tight = replace(env_v5, recipe_dir_plus=hp_tight)
+
+    all_cols = np.flatnonzero(model_fr.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model_fr.A0, np.eye(n)[:, all_cols], workers=2)
+    ctx_sub = build_rcot_active_context(
+        model_fr, active_cols=all_cols[: max(4, all_cols.size // 2)], W_act=W_all[:, : max(4, all_cols.size // 2)],
+        primary_product_mask=prim_mask, min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+    sr, _ = solve_rcot_lp(
+        model_fr, ctx_sub, env_tight, sp, enable_pricing=True, max_pricing_rounds=5, workers=1,
+    )
+    assert sr.validation is not None and sr.validation.passed, f"Validation failed: {sr.validation.failed_checks}"
+    assert sr.pricing_checked and math.isfinite(sr.pricing_dual_check_err)
+    assert sr.pricing_dual_check_err <= 1.0e-7, f"Pricing dual err too high: {sr.pricing_dual_check_err}"
+    assert sr.reconstructed is not None
+    assert sr.reconstructed.max_abs_frozen_dx <= 1.0e-6
+    assert math.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-6
+
+
+
 
 
 
