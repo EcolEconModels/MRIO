@@ -466,3 +466,51 @@ def test_w_act_precomputed_slicing_and_per_source_nesting() -> None:
             assert any(float(np.max(np.abs(o.b_col - b))) <= 1.0e-10 for b in cands), (
                 f"Option {o.option_id} on col {o.col_j} was crowded out of ALL library!"
             )
+
+
+def test_raw_bound_rejection_deadline_and_thread_safety() -> None:
+    """Verify raw LP bound failure (no silent clipping), cumulative deadline, and thread-safe ctx sharing."""
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy.optimize import OptimizeResult
+    import ecolecon_mrio.rcot as rcot_mod
+
+    model, env, prim_mask = _toy_mrio(seed=61)
+    ctx = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES, min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.03 * X0_p[0], -0.03 * X0_p[1]], dtype=np.float64)
+
+    # 1. Thread-safe concurrent solves sharing immutable ctx & cached sparse projections
+    specs = [
+        RcotLPProblemSpec(objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt, recipe_lambda=b)
+        for b in (0.1, 0.35, 0.75, 1.0)
+    ]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(lambda sp: solve_rcot_lp(model, ctx, env, sp, workers=1), specs))
+    assert all(r.status == "optimal" and r.validation is not None and r.validation.passed for r in results)
+    assert ctx._A_xi_sparse is not None and len(ctx._mix_csr_cache) >= 1 and len(ctx._proj_cache) >= 1
+    # Monotone non-increasing D(b)
+    ds = [r.objective_value for r in results]
+    assert ds[0] >= ds[1] - 1.0e-6 >= ds[2] - 2.0e-6 >= ds[3] - 3.0e-6
+
+    # 2. Cumulative deadline immediately flags time_limit when budget <= 0
+    r_tl = solve_rcot_lp(model, ctx, env, specs[-1], time_limit=0.5, workers=1)
+    assert r_tl.status == "time_limit"
+
+    # 3. Materially negative raw LP variable is NOT silently clipped; fails raw_lp_bounds_ok
+    orig_run = rcot_mod.run_linprog_highs
+    def fake_neg_run(c, A_ub, b_ub, A_eq, b_eq, bounds, **kw):
+        x_bad = np.zeros(len(c), dtype=np.float64)
+        x_bad[0] = -0.05  # material negative violation (> 1e-3)
+        return OptimizeResult(success=True, status=0, message="fake negative", x=x_bad, fun=0.0)
+    rcot_mod.run_linprog_highs = fake_neg_run
+    try:
+        r_bad = solve_rcot_lp(model, ctx, env, specs[-1], workers=1)
+        assert r_bad.status == "solver_failed"
+        assert r_bad.validation is not None and not r_bad.validation.checks["raw_lp_bounds_ok"]
+    finally:
+        rcot_mod.run_linprog_highs = orig_run

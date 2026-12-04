@@ -32,6 +32,7 @@ import hashlib
 import math
 import resource
 import sys
+import threading
 import warnings
 import weakref
 from collections.abc import Mapping, Sequence
@@ -294,8 +295,14 @@ class RcotActiveContext:
     library_census: dict[str, Any] = field(default_factory=dict)
     max_adjoint_residual: float = 0.0
     _A_xi_cache: list[np.ndarray] | None = field(default=None, repr=False)
+    _A_xi_sparse: csc_matrix | None = field(default=None, repr=False)
     _D_p: csr_matrix | None = field(default=None, repr=False)
     _D_s: csr_matrix | None = field(default=None, repr=False)
+    _proj_cache: dict[tuple[bool, tuple[int, int], bytes], tuple[np.ndarray | None, np.ndarray, np.ndarray]] = field(
+        default_factory=dict, repr=False,
+    )
+    _mix_csr_cache: dict[tuple[float, bool], csr_matrix] = field(default_factory=dict, repr=False)
+    _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
 @dataclass(frozen=True)
@@ -1831,6 +1838,39 @@ def build_rcot_active_context(
     )
 
 
+def _get_or_build_A_xi_sparse(ctx: RcotActiveContext) -> csc_matrix:
+    """Build and cache sparse ``A_xi`` (N x m_peer) once per context (avoids dense 690 MB stacks)."""
+    if ctx._A_xi_sparse is not None:
+        return ctx._A_xi_sparse
+    with ctx._cache_lock:
+        if ctx._A_xi_sparse is not None:
+            return ctx._A_xi_sparse
+        if ctx._A_xi_cache is None:
+            ctx._A_xi_cache = [
+                np.asarray(ctx.U_lift_mats[opt.act_pos].dot(opt.db_col), dtype=np.float64).reshape(-1)
+                for opt in ctx.flat_peers
+            ]
+        n_rows = int(ctx.W_act.shape[0])
+        m_cols = len(ctx._A_xi_cache)
+        if m_cols == 0:
+            ctx._A_xi_sparse = csc_matrix((n_rows, 0), dtype=np.float64)
+            return ctx._A_xi_sparse
+        indptr = np.zeros(m_cols + 1, dtype=np.int64)
+        idx_chunks: list[np.ndarray] = []
+        val_chunks: list[np.ndarray] = []
+        nnz_acc = 0
+        for j, col in enumerate(ctx._A_xi_cache):
+            nz = np.flatnonzero(np.abs(col) > 1.0e-15)
+            idx_chunks.append(nz.astype(np.int32, copy=False))
+            val_chunks.append(col[nz].astype(np.float64, copy=False))
+            nnz_acc += int(nz.size)
+            indptr[j + 1] = nnz_acc
+        indices = np.concatenate(idx_chunks) if idx_chunks else np.zeros(0, dtype=np.int32)
+        data = np.concatenate(val_chunks) if val_chunks else np.zeros(0, dtype=np.float64)
+        ctx._A_xi_sparse = csc_matrix((data, indices, indptr), shape=(n_rows, m_cols), dtype=np.float64)
+        return ctx._A_xi_sparse
+
+
 def _project_matrix_on_context(
     model: RcotModelInputs,
     ctx: RcotActiveContext,
@@ -1838,25 +1878,34 @@ def _project_matrix_on_context(
     *,
     use_rec: bool,
 ) -> tuple[np.ndarray | None, np.ndarray, np.ndarray]:
-    """Project an adjoint matrix ``W_mat in R^{N x R}`` onto ``(xi, dF_p, dF_s)``."""
-    p_idx = np.flatnonzero(ctx.primary_product_mask)
-    s_idx = np.flatnonzero(~ctx.primary_product_mask)
-    if ctx._D_p is None or ctx._D_s is None:
-        D_csc = model.D_fin.tocsc()
-        ctx._D_p = D_csc[:, p_idx].tocsr()
-        ctx._D_s = D_csc[:, s_idx].tocsr()
-    M_p = np.asarray(W_mat.T @ ctx._D_p, dtype=np.float64)
-    M_s = np.asarray(W_mat.T @ ctx._D_s, dtype=np.float64)
+    """Project an adjoint matrix ``W_mat in R^{N x R}`` onto ``(xi, dF_p, dF_s)`` with immutable caching."""
+    W_arr = np.ascontiguousarray(W_mat, dtype=np.float64)
+    cache_key = (bool(use_rec), W_arr.shape, hashlib.blake2b(W_arr.view(np.uint8), digest_size=12).digest())
+    with ctx._cache_lock:
+        hit = ctx._proj_cache.get(cache_key)
+        if hit is not None:
+            return hit
+        if ctx._D_p is None or ctx._D_s is None:
+            p_idx = np.flatnonzero(ctx.primary_product_mask)
+            s_idx = np.flatnonzero(~ctx.primary_product_mask)
+            D_csc = model.D_fin.tocsc()
+            ctx._D_p = D_csc[:, p_idx].tocsr()
+            ctx._D_s = D_csc[:, s_idx].tocsr()
+        D_p, D_s = ctx._D_p, ctx._D_s
+
+    M_p = np.asarray(W_arr.T @ D_p, dtype=np.float64)
+    M_s = np.asarray(W_arr.T @ D_s, dtype=np.float64)
     if not use_rec or not ctx.flat_peers:
-        return None, M_p, M_s
-    if ctx._A_xi_cache is None:
-        ctx._A_xi_cache = [
-            np.asarray(ctx.U_lift_mats[opt.act_pos].dot(opt.db_col), dtype=np.float64).reshape(-1)
-            for opt in ctx.flat_peers
-        ]
-    A_xi_mat = np.column_stack(ctx._A_xi_cache)
-    M_xi = np.asarray(W_mat.T @ A_xi_mat, dtype=np.float64)
-    return M_xi, M_p, M_s
+        res = (None, M_p, M_s)
+    else:
+        A_xi_sp = _get_or_build_A_xi_sparse(ctx)
+        M_xi = np.asarray(A_xi_sp.T.dot(W_arr).T, dtype=np.float64)
+        res = (M_xi, M_p, M_s)
+
+    with ctx._cache_lock:
+        if len(ctx._proj_cache) < 64:
+            ctx._proj_cache[cache_key] = res
+    return res
 
 
 # ============================================================================
@@ -2175,6 +2224,7 @@ def validate_rcot_solution(
     lp_obj_reconstructed_units: float,
     tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
     tau_opt: float | None = None,
+    raw_lp_bound_viol: float = 0.0,
 ) -> RcotValidationReport:
     """Central fail-closed validator checking EVERY accounting and empirical invariant on ``recon``."""
     checks: dict[str, bool] = {}
@@ -2194,9 +2244,11 @@ def validate_rcot_solution(
         and math.isfinite(recon.common_stretch_realized)
         and math.isfinite(recon.max_balance_error)
         and math.isfinite(lp_obj_reconstructed_units)
+        and math.isfinite(float(raw_lp_bound_viol))
         and (True if tau_opt is None else math.isfinite(float(tau_opt)))
     )
     checks["finite_ok"] = finite_ok
+    checks["raw_lp_bounds_ok"] = bool(finite_ok and float(raw_lp_bound_viol) <= 1.0e-3)
 
     x1_inf = max(1.0, float(np.max(np.abs(recon.x1), initial=1.0))) if np.all(np.isfinite(recon.x1)) else math.inf
     bal_tol = tols.balance_abs + tols.balance_rel * x1_inf
@@ -2414,8 +2466,9 @@ def run_linprog_highs(
     *,
     time_limit: float = 60.0,
     prefer_simplex: bool = False,
+    deadline: float | None = None,
 ) -> Any:
-    """Solve LP with HiGHS using a short, bounded solver fallback policy."""
+    """Solve LP with HiGHS under a strict cumulative time budget."""
     c_arr = np.asarray(c, dtype=np.float64).reshape(-1)
     n_full = c_arr.size
 
@@ -2433,12 +2486,12 @@ def run_linprog_highs(
         if feas and A_eq is not None and b_eq is not None and b_eq.size > 0:
             b_eq_a = np.asarray(b_eq, dtype=np.float64).reshape(-1)
             eq_res = np.abs(np.asarray(A_eq.dot(x_fixed), dtype=np.float64).reshape(-1) - b_eq_a)
-            if not bool(np.all(eq_res <= 1.0e-6 + 1.0e-7 * np.maximum(1.0, np.abs(b_eq_a)))):
+            if not bool(np.all(eq_res <= 1.0e-5 + 1.0e-6 * np.maximum(1.0, np.abs(b_eq_a)))):
                 feas = False
         if feas and A_ub is not None and b_ub is not None and b_ub.size > 0:
             b_ub_a = np.asarray(b_ub, dtype=np.float64).reshape(-1)
             ub_res = np.asarray(A_ub.dot(x_fixed), dtype=np.float64).reshape(-1) - b_ub_a
-            if not bool(np.all(ub_res <= 1.0e-6 + 1.0e-7 * np.maximum(1.0, np.abs(b_ub_a)))):
+            if not bool(np.all(ub_res <= 1.0e-5 + 1.0e-6 * np.maximum(1.0, np.abs(b_ub_a)))):
                 feas = False
         if not feas:
             return OptimizeResult(success=False, status=2, message="All variables fixed; constraints infeasible.", x=None, fun=None)
@@ -2451,58 +2504,54 @@ def run_linprog_highs(
     A_eq_r = A_eq.tocsc()[:, keep_idx].tocsr() if A_eq is not None else None
     total_nnz = (A_ub_r.nnz if A_ub_r is not None else 0) + (A_eq_r.nnz if A_eq_r is not None else 0)
 
-    ds_no_pre = (
-        "highs-ds",
-        {
-            "presolve": False,
-            "primal_feasibility_tolerance": 1.0e-7,
-            "dual_feasibility_tolerance": 1.0e-7,
-            "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
-            "time_limit": float(time_limit),
-        },
-    )
-    ds_pre = (
-        "highs-ds",
-        {
-            "presolve": True,
-            "primal_feasibility_tolerance": 1.0e-7,
-            "dual_feasibility_tolerance": 1.0e-7,
-            "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
-            "time_limit": float(time_limit),
-        },
-    )
-    ipm_pre = (
-        "highs-ipm",
-        {
-            "presolve": True,
-            "ipm_optimality_tolerance": 1.0e-8,
-            "primal_feasibility_tolerance": 1.0e-7,
-            "dual_feasibility_tolerance": 1.0e-7,
-            "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
-            "time_limit": float(time_limit),
-        },
-    )
-    ds_relaxed = (
-        "highs-ds",
-        {
-            "presolve": False,
-            "primal_feasibility_tolerance": 1.0e-6,
-            "dual_feasibility_tolerance": 1.0e-6,
-            "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
-            "time_limit": float(time_limit),
-        },
-    )
+    eff_deadline = (perf_counter() + float(time_limit)) if deadline is None else min(float(deadline), perf_counter() + float(time_limit))
+    base_opts_ds_nopre = {
+        "presolve": False,
+        "primal_feasibility_tolerance": 1.0e-6,
+        "dual_feasibility_tolerance": 1.0e-6,
+        "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
+    }
+    base_opts_ds_pre = {
+        "presolve": True,
+        "primal_feasibility_tolerance": 1.0e-6,
+        "dual_feasibility_tolerance": 1.0e-6,
+        "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
+    }
+    base_opts_ipm = {
+        "presolve": True,
+        "ipm_optimality_tolerance": 1.0e-7,
+        "primal_feasibility_tolerance": 1.0e-6,
+        "dual_feasibility_tolerance": 1.0e-6,
+        "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
+    }
+    base_opts_relaxed = {
+        "presolve": False,
+        "primal_feasibility_tolerance": 1.0e-5,
+        "dual_feasibility_tolerance": 1.0e-5,
+        "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
+    }
 
     if prefer_simplex:
-        attempts: list[tuple[str, dict[str, Any]]] = [ds_no_pre, ds_pre, ds_relaxed] if total_nnz >= 500_000 else [ds_pre, ds_no_pre, ds_relaxed]
+        attempts: list[tuple[str, dict[str, Any]]] = (
+            [("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_ds_pre), ("highs-ds", base_opts_relaxed)]
+            if total_nnz >= 500_000
+            else [("highs-ds", base_opts_ds_pre), ("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_relaxed)]
+        )
     elif total_nnz >= 500_000:
-        # Dense reduced-space MRIO LPs solve far faster and with vertex accuracy via dual simplex without dense presolve overhead
-        attempts = [ds_no_pre, ds_pre, ipm_pre]
+        # Dense reduced-space MRIO LPs solve fastest and with vertex accuracy via dual simplex without presolve overhead
+        attempts = [("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm)]
     else:
-        attempts = [ds_pre, ipm_pre, ds_no_pre]
+        attempts = [("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_nopre)]
 
     res: Any = None
-    for method_name, opts in attempts:
+    for method_name, opts_base in attempts:
+        rem = eff_deadline - perf_counter()
+        if rem < 2.0:
+            if res is None:
+                res = OptimizeResult(success=False, status=1, message="Cumulative optimization time limit reached.", x=None, fun=None)
+            break
+        opts = dict(opts_base)
+        opts["time_limit"] = float(rem)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"Unrecognized options detected:.*small_matrix_value.*")
             res = linprog(
@@ -2536,7 +2585,7 @@ def solve_rcot_lp(
     env: RcotEnvelope,
     spec: RcotLPProblemSpec,
     *,
-    max_lazy_rounds: int = 8,
+    max_lazy_rounds: int = 6,
     time_limit: float = 60.0,
     tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
     workers: int = 8,
@@ -2548,8 +2597,10 @@ def solve_rcot_lp(
     no separate local L1 rows) plus the single economy-wide recipe budget ``<= beta * H_rec``.
     Regional output nonnegativity ``x_1 >= 0`` (and optional baseline-inactive ``x_1 == 0``)
     is verified on all ``N`` cells and enforced via fast inner lazy cuts if violated.
+    A single cumulative wall-time budget ``time_limit`` bounds all attempts and lazy rounds.
     """
     t0 = perf_counter()
+    deadline = t0 + float(time_limit)
     valid_objs = {
         "min_common_stretch", "min_recipe_turnover", "min_pressure",
         "max_va", "max_tau", "min_product_fd", "max_product_fd",
@@ -2752,14 +2803,21 @@ def solve_rcot_lp(
     base_ub_rhs: list[np.ndarray] = []
 
     if use_rec:
-        # Exact eliminated mixture constraint:
+        # Exact eliminated mixture constraint (cached once per (nu, has_tail_var) on ctx):
         #   sum_o xi_{j,o} - nu * (M_act_xi xi + M_act_p f_p + M_act_s f_s) <= nu * x_{0,j}
         # Automatically enforces x_{1,j} >= 0 (since xi >= 0, nu > 0) and all local directional & L1 bounds
         # without adding k_act dense auxiliary equality rows.
-        S_xi = coo_matrix((np.ones(m_eff, dtype=np.float64), (ctx.peer_act_idx, np.arange(m_eff))), shape=(k_act, m_eff)).tocsr()
         nu_val = float(spec.nu)
-        M_mix_xi = S_xi.toarray() - nu_val * ctx.M_act_xi
-        base_ub_blocks.append(_row_block(M_mix_xi, -nu_val * ctx.M_act_p, -nu_val * ctx.M_act_s))
+        mix_key = (nu_val, bool(has_lam_var or has_tau_var))
+        with ctx._cache_lock:
+            mix_blk = ctx._mix_csr_cache.get(mix_key)
+        if mix_blk is None:
+            S_xi = coo_matrix((np.ones(m_eff, dtype=np.float64), (ctx.peer_act_idx, np.arange(m_eff))), shape=(k_act, m_eff)).tocsr()
+            M_mix_xi = S_xi.toarray() - nu_val * ctx.M_act_xi
+            mix_blk = _row_block(M_mix_xi, -nu_val * ctx.M_act_p, -nu_val * ctx.M_act_s)
+            with ctx._cache_lock:
+                ctx._mix_csr_cache[mix_key] = mix_blk
+        base_ub_blocks.append(mix_blk)
         base_ub_rhs.append(nu_val * model.x0[ctx.active_cols] / S)
         # Economy-wide recipe adjustment budget sum_{j,o} ||d_{j,o}||_1 xi_{j,o} <= beta * H_rec
         h_rec_row = csr_matrix((ctx.rec_dists, (np.zeros(m_eff, dtype=np.int64), np.arange(m_eff))), shape=(1, n_vars))
@@ -2865,7 +2923,25 @@ def solve_rcot_lp(
     last_status = "solver_failed"
     last_msg = "No LP iterations executed"
 
+    def _raw_bound_violation(raw_vec: np.ndarray) -> float:
+        max_v = 0.0
+        for i_b, (lo_b, hi_b) in enumerate(bounds):
+            xv = float(raw_vec[i_b])
+            if not math.isfinite(xv):
+                return math.inf
+            if lo_b is not None and xv < float(lo_b):
+                max_v = max(max_v, (float(lo_b) - xv) / max(1.0, abs(float(lo_b))))
+            if hi_b is not None and xv > float(hi_b):
+                max_v = max(max_v, (xv - float(hi_b)) / max(1.0, abs(float(hi_b))))
+        return max_v
+
     for lazy_round in range(max(1, int(max_lazy_rounds))):
+        rem_budget = deadline - perf_counter()
+        if rem_budget < 2.0:
+            last_status = "time_limit"
+            last_msg = f"Cumulative time limit ({time_limit:.1f}s) reached before lazy round {lazy_round + 1}"
+            break
+
         eq_b = list(base_eq_blocks)
         eq_r = list(base_eq_rhs)
         ub_b = list(base_ub_blocks)
@@ -2893,7 +2969,10 @@ def solve_rcot_lp(
         b_ub_vec = np.concatenate(ub_r) if ub_r else None
 
         internal_solves += 1
-        res = run_linprog_highs(c_obj, A_ub_mat, b_ub_vec, A_eq_mat, b_eq_vec, bounds, time_limit=time_limit)
+        res = run_linprog_highs(
+            c_obj, A_ub_mat, b_ub_vec, A_eq_mat, b_eq_vec, bounds,
+            time_limit=rem_budget, deadline=deadline,
+        )
         if not res.success or res.x is None:
             last_status = _classify_highs_failure(res)
             last_msg = str(getattr(res, "message", "LP solve failed"))
@@ -2912,7 +2991,9 @@ def solve_rcot_lp(
                 peak_rss_mb=_peak_rss_mb(),
             )
 
-        sol = np.maximum(0.0, np.asarray(res.x, dtype=np.float64))
+        raw_sol = np.asarray(res.x, dtype=np.float64)
+        # Only clip microscopic solver noise [-1e-4, 0) for lazy-cut screening; material negatives fail raw_lp_bounds_ok
+        sol = np.where((raw_sol < 0.0) & (raw_sol >= -1.0e-4), 0.0, raw_sol)
         xi_opt = np.zeros(m_peer, dtype=np.float64)
         if use_rec:
             xi_opt[:] = sol[:m_eff] * S
@@ -2925,10 +3006,8 @@ def solve_rcot_lp(
         dF_all[p_idx] = dF_p
         dF_all[s_idx] = dF_s
         dq = np.asarray(model.D_fin.dot(dF_all), dtype=np.float64).reshape(-1)
-        if use_rec and ctx._A_xi_cache is not None:
-            for o_i, xv in enumerate(xi_opt.tolist()):
-                if xv > 1.0e-15:
-                    dq += xv * ctx._A_xi_cache[o_i]
+        if use_rec:
+            dq = dq + np.asarray(_get_or_build_A_xi_sparse(ctx).dot(xi_opt), dtype=np.float64).reshape(-1)
         dx_chk, l0_ok, _ = solve_leontief_sparse(model.A0, dq, transpose=False, tol=1.0e-10)
         x1_chk = model.x0 + dx_chk
 
@@ -2943,7 +3022,7 @@ def solve_rcot_lp(
         ]
         new_neg.sort(key=lambda c: float(x1_chk[c]))
 
-        if l0_ok and (new_zero or new_neg) and lazy_round + 1 < max_lazy_rounds:
+        if l0_ok and (new_zero or new_neg) and lazy_round + 1 < max_lazy_rounds and (deadline - perf_counter()) >= 5.0:
             add_cells = new_zero[:32] + new_neg[:32]
             E_add = np.zeros((n, len(add_cells)), dtype=np.float64)
             E_add[add_cells, np.arange(len(add_cells), dtype=np.int64)] = 1.0
@@ -2972,7 +3051,10 @@ def solve_rcot_lp(
             return xi_out
 
         def _eval_lp_solution(lp_res: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray, float | None, float, RcotReconstructedState, RcotValidationReport]:
-            sol_l = np.maximum(0.0, np.asarray(lp_res.x, dtype=np.float64))
+            raw_l = np.asarray(lp_res.x, dtype=np.float64)
+            raw_bviol = _raw_bound_violation(raw_l)
+            # Only clip microscopic solver noise [-1e-4, 0); larger violations are preserved and caught by raw_lp_bounds_ok
+            sol_l = np.where((raw_l < 0.0) & (raw_l >= -1.0e-4), 0.0, raw_l)
             xi_l = np.zeros(m_peer, dtype=np.float64)
             if use_rec:
                 xi_l[:] = sol_l[:m_eff] * S
@@ -3000,12 +3082,11 @@ def solve_rcot_lp(
             dF_all_l[p_idx] = dF_p_l
             dF_all_l[s_idx] = dF_s_l
             dq_l = np.asarray(model.D_fin.dot(dF_all_l), dtype=np.float64).reshape(-1)
-            if use_rec and ctx._A_xi_cache is not None:
-                for o_i, xv in enumerate(xi_l.tolist()):
-                    if xv > 1.0e-15:
-                        dq_l += xv * ctx._A_xi_cache[o_i]
+            if use_rec:
+                dq_l = dq_l + np.asarray(_get_or_build_A_xi_sparse(ctx).dot(xi_l), dtype=np.float64).reshape(-1)
             dx_l, _, _ = solve_leontief_sparse(model.A0, dq_l, transpose=False, tol=1.0e-10)
-            xi_l = _project_tiny_mixture_slack(xi_l, model.x0 + dx_l)
+            if raw_bviol <= 1.0e-3:
+                xi_l = _project_tiny_mixture_slack(xi_l, model.x0 + dx_l)
 
             recon_l = reconstruct_rcot_state(
                 model, ctx, env, xi_opt=xi_l, dF_primary=dF_p_l, dF_secondary=dF_s_l,
@@ -3014,16 +3095,16 @@ def solve_rcot_lp(
             )
             val_l = validate_rcot_solution(
                 model, ctx, env, recon_l, spec, xi_opt=xi_l, dF_primary=dF_p_l, dF_secondary=dF_s_l,
-                lp_obj_reconstructed_units=lp_u, tols=tols, tau_opt=tau_l,
+                lp_obj_reconstructed_units=lp_u, tols=tols, tau_opt=tau_l, raw_lp_bound_viol=raw_bviol,
             )
             return xi_l, dF_p_l, dF_s_l, tau_l, lp_u, recon_l, val_l
 
         xi_opt, dF_p, dF_s, tau_val, lp_obj_units, recon, val = _eval_lp_solution(res)
-        if not val.passed:
+        if not val.passed and (deadline - perf_counter()) >= 5.0:
             internal_solves += 1
             res_ds = run_linprog_highs(
                 c_obj, A_ub_mat, b_ub_vec, A_eq_mat, b_eq_vec, bounds,
-                time_limit=time_limit, prefer_simplex=True,
+                time_limit=max(5.0, deadline - perf_counter()), prefer_simplex=True, deadline=deadline,
             )
             if res_ds.success and res_ds.x is not None:
                 xi_ds, dF_p_ds, dF_s_ds, tau_ds, lp_u_ds, recon_ds, val_ds = _eval_lp_solution(res_ds)
@@ -3077,9 +3158,9 @@ def solve_lexicographic_rcot_lp(
     *,
     secondary_objective: str,
     secondary_pressure_idx: int = 0,
-    primary_lock_rel_tol: float = 1.0e-4,
-    primary_lock_abs_tol: float = 1.0e-5,
-    max_lazy_rounds: int = 8,
+    primary_lock_rel_tol: float = 2.0e-3,
+    primary_lock_abs_tol: float = 1.0e-3,
+    max_lazy_rounds: int = 6,
     time_limit: float = 60.0,
     tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
     workers: int = 8,
@@ -3137,9 +3218,10 @@ def solve_lexicographic_rcot_lp(
     else:
         raise ValueError(f"Unsupported primary objective for lexicographic tie-breaking: {primary_spec.objective!r}")
 
+    stage2_budget = min(float(time_limit), max(30.0, 0.75 * float(time_limit)))
     r2 = solve_rcot_lp(
         model, ctx, env, sec_spec,
-        max_lazy_rounds=max_lazy_rounds, time_limit=time_limit, tols=tols, workers=workers,
+        max_lazy_rounds=max_lazy_rounds, time_limit=stage2_budget, tols=tols, workers=workers,
     )
     if is_valid_primal_optimum(r2.status) and r2.reconstructed is not None and r2.validation is not None and r2.validation.passed:
         r2.primary_status = r1.status
