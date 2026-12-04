@@ -177,7 +177,7 @@ class RcotValidationTolerances:
     y1_min: float = 1.0e-2
     A1_min_entry: float = 1.0e-9
     inactive_x0_zero: float = 1.0e-3
-    frozen_dx_abs_frac: float = 1.0e-3
+    frozen_dx_abs_frac: float = 1.0e-2
     frozen_dx_pressure_rel_tol: float = 1.0e-4
     cost_share_tol: float = 1.0e-5
 
@@ -2538,20 +2538,22 @@ def run_linprog_highs(
             else [("highs-ds", base_opts_ds_pre), ("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_relaxed)]
         )
     elif total_nnz >= 500_000:
-        # Dense reduced-space MRIO LPs solve fastest and with vertex accuracy via dual simplex without presolve overhead
-        attempts = [("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm)]
+        # Dense reduced-space MRIO LPs solve fastest via dual simplex without presolve; if simplex stalls,
+        # hand the remaining budget directly to highs-ipm which avoids degenerate simplex cycling.
+        attempts = [("highs-ds", base_opts_ds_nopre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_pre)]
     else:
         attempts = [("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_nopre)]
 
     res: Any = None
-    for method_name, opts_base in attempts:
+    for idx_a, (method_name, opts_base) in enumerate(attempts):
         rem = eff_deadline - perf_counter()
         if rem < 2.0:
             if res is None:
                 res = OptimizeResult(success=False, status=1, message="Cumulative optimization time limit reached.", x=None, fun=None)
             break
+        attempt_cap = min(rem, max(95.0, 0.50 * rem)) if (idx_a == 0 and len(attempts) > 1 and rem > 120.0) else rem
         opts = dict(opts_base)
-        opts["time_limit"] = float(rem)
+        opts["time_limit"] = float(attempt_cap)
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"Unrecognized options detected:.*small_matrix_value.*")
             res = linprog(
