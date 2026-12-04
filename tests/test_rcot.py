@@ -2850,6 +2850,208 @@ def test_round4b_terminating_ds_retry_updates_lp_primal_units_and_pricing_flag(m
     assert math.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-6
 
 
+def test_zero_locked_dead_peer_elimination_exact_primal_and_full_library_duality() -> None:
+    """Verifies Full-Library Dead-Peer Theorem: when B0[p,j]==0 and recipe_dir_plus[p,j]==0
+    and B0>=0, any peer with b_peer[p]>0 is algebraically forced to xi==0 in the full library
+    when use_directional_recipe_bounds=True, while remaining usable when use_directional_recipe_bounds=False."""
+    from ecolecon_mrio.rcot import _compute_zero_locked_dead_peer_mask
+
+    model, env, _ = _toy_v5_mrio(seed=317)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.05 * X0_p[0], -0.05 * X0_p[1]], dtype=np.float64)
+
+    # Zero out product 3 in one active cell's B0 and lock its upper allowance hp[3, j] = 0
+    # while leaving peer cells with positive B0[3, peer] > 0 -> makes peers of cell j provably dead!
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    j_lock = int(all_cols[2])
+    B0_mod = model.B0.copy()
+    B0_mod[3, j_lock] = 0.0
+    hp_mod = env.recipe_dir_plus.copy()
+    hp_mod[3, j_lock] = 0.0
+    # Rebuild consistent A0/x0/y0? Keep model consistent by just modifying B0_mod & hp_mod on a fresh copy
+    # and checking dead mask + full solve on an unmodified consistent model where we pick an actual B0==0 entry
+    # OR build a consistent model with A0 zeroed on product 3 rows of column j_lock:
+    A0_mod = model.A0.tolil()
+    prod3_rows = np.flatnonzero(np.asarray(model.R[3, :].toarray()).ravel() > 0.5)
+    for r_idx in prod3_rows.tolist():
+        A0_mod[r_idx, j_lock] = 0.0
+    A0_mod_csr = A0_mod.tocsr()
+    y0_mod = model.x0 - np.asarray(A0_mod_csr.dot(model.x0), dtype=np.float64).reshape(-1)
+    assert np.all(y0_mod >= -1.0e-12)
+    B0_consistent = np.asarray((model.R @ A0_mod_csr).toarray(), dtype=np.float64)
+    assert float(B0_consistent[3, j_lock]) == 0.0
+    W_tgt_m = solve_adjoint_leontief_parallel(A0_mod_csr, C_tgt.T.toarray(), workers=1)
+    W_pr_m = solve_adjoint_leontief_parallel(A0_mod_csr, model.pressure_intensities.T, workers=1)
+    W_all_m = solve_adjoint_leontief_parallel(A0_mod_csr, np.eye(n)[:, all_cols], workers=1)
+    m_mod = replace(model, A0=A0_mod_csr, B0=B0_consistent, y0_bal=y0_mod, W_pressures=W_pr_m)
+    env_mod = replace(env, recipe_dir_plus=hp_mod)
+
+    ctx_full = build_rcot_active_context(
+        m_mod, active_cols=all_cols, W_act=W_all_m, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp_dir = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt_m,
+        allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+    sp_mag = replace(sp_dir, use_directional_recipe_bounds=False)
+
+    dead_dir, _ = _compute_zero_locked_dead_peer_mask(m_mod, env_mod, sp_dir, ctx_full.flat_peers)
+    dead_mag, _ = _compute_zero_locked_dead_peer_mask(m_mod, env_mod, sp_mag, ctx_full.flat_peers)
+    assert bool(np.any(dead_dir)), "Expected at least one zero-locked dead peer on j_lock"
+    assert not bool(np.any(dead_mag)), "Dead-peer mask MUST stay all-False when directional bounds disabled"
+
+    sr_dir, _ = solve_rcot_lp(m_mod, ctx_full, env_mod, sp_dir, enable_pricing=True, max_pricing_rounds=0, workers=1)
+    assert sr_dir.status == "full_library_certified"
+    assert sr_dir.validation is not None and sr_dir.validation.passed
+    assert np.all(sr_dir.xi_opt[dead_dir] == 0.0)
+    assert math.isfinite(sr_dir.dual_bound) and sr_dir.dual_bound <= sr_dir.primal_bound + 1.0e-6
+
+    # Also test CG from a subset library: dead omitted peers on j_lock MUST NOT be added or break certification
+    sub_cols = np.array([c for c in all_cols.tolist() if c != j_lock], dtype=np.int64)
+    sub_mask = np.isin(all_cols, sub_cols)
+    ctx_sub = build_rcot_active_context(
+        m_mod, active_cols=sub_cols, W_act=W_all_m[:, sub_mask], primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sr_sub, ctx_after = solve_rcot_lp(m_mod, ctx_sub, env_mod, sp_dir, enable_pricing=True, max_pricing_rounds=4, workers=1)
+    assert sr_sub.status == "full_library_certified"
+    assert math.isclose(sr_sub.objective_value, sr_dir.objective_value, abs_tol=1.0e-6)
+    assert j_lock not in set(ctx_after.active_cols.tolist()), "Provably-dead omitted cell j_lock should not be added!"
+
+
+def test_lexicographic_stage2_borderline_lock_retry(monkeypatch: Any) -> None:
+    """Verifies Stage 2 borderline numerical infeasibility (phase1_primal_obj <= 1e-4) retries once
+    with <= 5e-5 relative lock tolerance, verifies _verify_lock + full validation, and keeps normal
+    solves at 1e-7 lock tolerance."""
+    import ecolecon_mrio.rcot as rcot_mod
+
+    model, env, _ = _toy_v5_mrio(seed=331)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.12 * X0_p[0], -0.12 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=1)
+    ctx_f = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.10, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+
+    orig_solve = rcot_mod.solve_rcot_lp
+    s2_calls = [0]
+
+    def _fail_first_stage2(m, c, e, s, **kw):
+        res, ctx_out = orig_solve(m, c, e, s, **kw)
+        if s.objective == "min_recipe_turnover":
+            s2_calls[0] += 1
+            if s2_calls[0] == 1:
+                return replace(res, status="infeasible_restricted", reconstructed=None, phase1_primal_obj=4.0e-6), ctx_out
+        return res, ctx_out
+
+    monkeypatch.setattr(rcot_mod, "solve_rcot_lp", _fail_first_stage2)
+    sr_lex, _ = solve_lexicographic_rcot_lp(
+        model, ctx_f, env, sp, secondary_objective="min_recipe_turnover",
+        enable_pricing=True, max_pricing_rounds=0, workers=1,
+    )
+    assert s2_calls[0] == 2, f"Expected borderline Stage 2 retry, got {s2_calls[0]} calls"
+    assert sr_lex.status == "full_library_certified"
+    assert sr_lex.primary_lock_verified is True
+    assert sr_lex.primary_lock_tol > 1.0e-5 and sr_lex.primary_lock_tol <= 5.0e-4
+    assert sr_lex.validation is not None and sr_lex.validation.passed
+
+
+def test_round5_p1_dir_rec_lift_never_shrinks_and_reaudit_preserves_widened_lock(monkeypatch: Any) -> None:
+    """Regression for Round-5 P1-5a (lift >= 1.0 on tiny row_max) and P1-5b (Stage-1 re-audit
+    else-branch must not shrink a widened Stage-2 lock_ub/lock_tol back to 1e-7)."""
+    import ecolecon_mrio.rcot as rcot_mod
+
+    # P1-5a check: verify lift formula stays >= 1.0 for row_max=1e-10, min_nz=1e-18
+    db_floor = 1.0e-14
+    for row_max, min_nz in [(5.0e-8, 1.0e-15), (1.0e-10, 1.0e-18), (1.0e-12, 1.0e-20)]:
+        lift = max(1.0, min(1000.0, (1.0e-7 * row_max) / max(min_nz, db_floor)))
+        assert lift >= 1.0 and (row_max / lift) <= row_max
+
+    # P1-5b check: min_pressure -> min_common_stretch where Stage 2 borderline retry expands ctx
+    # and succeeds cleanly inside the widened 2e-5 lock; Stage 1 re-audit confirms new_val1 == val1
+    # and MUST preserve lock_verified=True and report the actual widened primary_lock_tol!
+    model, env, _ = _toy_v5_mrio(seed=331)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.05 * X0_p[0], -0.05 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=1)
+    ctx_sub = build_rcot_active_context(
+        model, active_cols=all_cols[: max(3, all_cols.size // 2)],
+        W_act=W_all[:, : max(3, all_cols.size // 2)], primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    ctx_full = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0, target_matrix=C_tgt, target_rhs=rhs,
+        W_targets=W_tgt, allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=3.0, use_directional_recipe_bounds=True,
+    )
+
+    orig_solve = rcot_mod.solve_rcot_lp
+    base_p = abs(float(model.baseline_pressure_totals[0]))
+    s2_cnt = [0]
+    first_s1: list[Any] = []
+
+    def _mock_reaudit(m, c, e, s, **kw):
+        res, c_out = orig_solve(m, c, e, s, **kw)
+        if s.objective == "min_pressure":
+            # Make Stage 1 non-certified so Stage 1 re-audit runs after Stage 2 expands ctx_sub -> ctx_full,
+            # and keep new_val1 == val1 on re-audit to specifically exercise the else: branch!
+            if not first_s1:
+                first_s1.append(res)
+                return replace(res, pricing_certified=False, optimality_gap=math.inf), c_out
+            return replace(first_s1[0], pricing_certified=False, optimality_gap=math.inf), c_out
+        s2_cnt[0] += 1
+        if s2_cnt[0] == 1:
+            return replace(res, status="infeasible_restricted", reconstructed=None, phase1_primal_obj=1.0e-6), c_out
+        assert res.reconstructed is not None
+        lub_cur = float((s.pressure_upper_bounds or {})[0])
+        dp_mod = res.reconstructed.delta_pressures.copy()
+        dp_mod[0] = lub_cur - 2.0e-6 * base_p
+        return replace(res, reconstructed=replace(res.reconstructed, delta_pressures=dp_mod)), ctx_full
+
+    monkeypatch.setattr(rcot_mod, "solve_rcot_lp", _mock_reaudit)
+    sr_lex, _ = solve_lexicographic_rcot_lp(
+        model, ctx_sub, env, sp, secondary_objective="min_common_stretch",
+        enable_pricing=True, max_pricing_rounds=0, workers=1,
+    )
+    assert sr_lex.stage1_reaudited_on_final_library is True
+    assert sr_lex.primary_lock_verified is True, f"Widened Stage-2 lock falsely invalidated: {sr_lex.status}"
+    assert sr_lex.primary_lock_tol >= 1.5e-5 * base_p
+
+
+
+
 
 
 

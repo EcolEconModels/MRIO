@@ -3204,6 +3204,38 @@ def _get_cell_peer_mats(
     return out
 
 
+def _compute_zero_locked_dead_peer_mask(
+    model: RcotModelInputs,
+    env: RcotEnvelope,
+    spec: RcotLPProblemSpec,
+    flat_peers: Sequence[PeerRecipeOption],
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Identify peers algebraically forced to ``xi == 0`` across the ENTIRE full library.
+
+    When signed directional recipe bounds are active and ``model.B0 >= 0``, any product ``p``
+    with ``B0[p, j] <= 0`` and ``recipe_dir_plus[p, j] <= 0`` satisfies ``db[p, j, o'] = b_peer[p, o'] >= 0``
+    for EVERY possible peer ``o'`` in the full library (active or omitted). Hence
+    ``sum_{o'} db[p, j, o'] xi_{j, o'} <= 0`` forces ``xi_{j, o} == 0`` identically for every peer ``o``
+    with ``db[p, j, o] > 0``. Eliminating these full-library-dead peers removes degenerate all-positive
+    zero-RHS rows, prevents 1e15 dual rays and HiGHS postsolve blow-ups, and prevents dead omitted peers
+    from polluting full-library pricing and Lagrangian bounds.
+    """
+    m = len(flat_peers)
+    dead = np.zeros(m, dtype=bool)
+    if not (
+        spec.use_directional_recipe_bounds
+        and env.recipe_dir_plus is not None
+        and bool(np.all(model.B0 >= 0.0))
+    ):
+        return dead, None
+    zero_locked = (model.B0 <= 0.0) & (env.recipe_dir_plus <= 0.0)
+    for o_i, opt in enumerate(flat_peers):
+        cj = int(opt.col_j)
+        if bool(np.any(opt.db_col[zero_locked[:, cj]] > 1.0e-14)):
+            dead[o_i] = True
+    return dead, zero_locked
+
+
 def _evaluate_rcot_pricing_audit(
     model: RcotModelInputs,
     ctx: RcotActiveContext,
@@ -3252,6 +3284,7 @@ def _evaluate_rcot_pricing_audit(
     hm_s: np.ndarray | None = None,
     r_fd_cert: np.ndarray | None = None,
     r_lam_cert: float | None = None,
+    dead_peer_mask: np.ndarray | None = None,
 ) -> tuple[
     float,
     float,
@@ -3274,8 +3307,11 @@ def _evaluate_rcot_pricing_audit(
     n = model.x0.size
     k_act = ctx.active_cols.size
     m_peer = len(ctx.flat_peers)
-    if bounds is not None and any(bounds[o_i] != (0.0, None) for o_i in range(m_peer)):
-        return math.inf, math.nan, -1, math.nan, math.nan, [], []
+    if bounds is not None:
+        for o_i in range(m_peer):
+            exp_b = (0.0, 0.0) if (dead_peer_mask is not None and bool(dead_peer_mask[o_i])) else (0.0, None)
+            if bounds[o_i] != exp_b:
+                return math.inf, math.nan, -1, math.nan, math.nan, [], []
     pi_all = -np.asarray(res.eqlin.marginals, dtype=np.float64)
     mu_all = np.maximum(0.0, -np.asarray(res.ineqlin.marginals, dtype=np.float64))
     lm_xi = np.asarray(res.full_lower_marginals[:m_peer], dtype=np.float64)
@@ -3389,6 +3425,8 @@ def _evaluate_rcot_pricing_audit(
         ma = float(mu_adopt[a_pos])
         md = float(mu_dhist[a_pos])
         for o_i, opt in items:
+            if dead_peer_mask is not None and bool(dead_peer_mask[o_i]):
+                continue
             rc_direct = (
                 float(np.dot(pr_dual_weights, opt.pressure_intensities - base_pr))
                 if ctx.comove_direct_intensities
@@ -3482,10 +3520,28 @@ def _evaluate_rcot_pricing_audit(
 
     alpha_ex = np.zeros(n, dtype=np.float64)
     beta_ex = np.zeros(n, dtype=np.float64)
+    zero_locked_mat: np.ndarray | None = (
+        (model.B0 <= 0.0) & (env.recipe_dir_plus <= 0.0)
+        if (
+            spec.use_directional_recipe_bounds
+            and env.recipe_dir_plus is not None
+            and bool(np.all(model.B0 >= 0.0))
+        )
+        else None
+    )
+    cell_live_mask: dict[int, np.ndarray] = {}
 
     for j in eligible_cells:
         opts_j_t = ctx._peer_cache[j]
         dB_j, dists_j, direct_j = ctx._peer_mat_cache[j]
+        if zero_locked_mat is not None:
+            zl_j = zero_locked_mat[:, j]
+            live_j = (~np.any(dB_j[zl_j, :] > 1.0e-14, axis=0)) if bool(np.any(zl_j)) else np.ones(len(opts_j_t), dtype=bool)
+        else:
+            live_j = np.ones(len(opts_j_t), dtype=bool)
+        cell_live_mask[j] = live_j
+        if not bool(np.any(live_j)):
+            continue
         uw_j = _cell_uw(j, w_adj, fb_w0)
         ap_j = col_to_apos.get(j)
         if ap_j is not None and ap_j in delta_mu_dir:
@@ -3504,6 +3560,8 @@ def _evaluate_rcot_pricing_audit(
         zero_dist_hit = False
         is_act_col = ap_j is not None
         for oi, opt_o in enumerate(opts_j_t):
+            if not bool(live_j[oi]):
+                continue
             r_val = float(rc_j[oi])
             if is_act_col and (j, int(opt_o.peer_col)) in active_pair_set:
                 continue
@@ -3533,9 +3591,9 @@ def _evaluate_rcot_pricing_audit(
 
         min_rc_global = min(min_rc_global, best_rc_j)
         eta_omit = math.inf if (not math.isfinite(eta_omit) or not math.isfinite(best_eta_j)) else max(eta_omit, best_eta_j)
-        neg_need = np.maximum(0.0, -rc_j)
+        neg_need = np.maximum(0.0, -rc_j[live_j])
         if float(np.max(neg_need)) > 0.0:
-            a_j, b_j = _min_local_dual_ab(spec.nu, float(env.delta_hist[j]), dists_j, neg_need)
+            a_j, b_j = _min_local_dual_ab(spec.nu, float(env.delta_hist[j]), dists_j[live_j], neg_need)
             alpha_ex[j] = a_j
             beta_ex[j] = b_j
         else:
@@ -3660,7 +3718,13 @@ def _evaluate_rcot_pricing_audit(
             a_next = np.zeros(n, dtype=np.float64)
             b_next = np.zeros(n, dtype=np.float64)
             for j in eligible_cells:
-                dB_j, dists_j, direct_j = ctx._peer_mat_cache[j]
+                live_j = cell_live_mask[j]
+                if not bool(np.any(live_j)):
+                    continue
+                dB_j_raw, dists_j_raw, direct_j_raw = ctx._peer_mat_cache[j]
+                dB_j = dB_j_raw[:, live_j]
+                dists_j = dists_j_raw[live_j]
+                direct_j = direct_j_raw[:, live_j] if direct_j_raw is not None else None
                 uw_j = _cell_uw(j, w_cur, fb_c)
                 ap_j = col_to_apos.get(j)
                 uw_eff_j = (uw_j + delta_mu_dir[ap_j]) if (ap_j is not None and ap_j in delta_mu_dir) else uw_j
@@ -4205,6 +4269,11 @@ def _solve_rcot_lp_core(
         dhist_scales: np.ndarray | None = None
         sign_guard_scales: np.ndarray | None = None
 
+        dead_peer_mask = (
+            _compute_zero_locked_dead_peer_mask(model, env, spec, cur_ctx.flat_peers)[0]
+            if use_rec
+            else np.zeros(0, dtype=bool)
+        )
         # 3 & 5. Active outputs & recipe adoption / local historical / signed directional / aggregate budget constraints
         if use_rec:
             eq_blocks.append(_row_block(
@@ -4264,9 +4333,12 @@ def _solve_rcot_lp_core(
                 db_floor = 1.0e-14
                 nu_eff = float(spec.nu)
                 for a_pos, items in _group_flat_peers_by_apos(cur_ctx.flat_peers).items():
+                    live_items = [(o_i, opt) for o_i, opt in items if not bool(dead_peer_mask[o_i])]
+                    if not live_items:
+                        continue
                     cj = int(cur_ctx.active_cols[a_pos])
-                    o_idxs = [it[0] for it in items]
-                    dB_a = np.column_stack([it[1].db_col for it in items])  # (P, n_opts)
+                    o_idxs = [it[0] for it in live_items]
+                    dB_a = np.column_stack([it[1].db_col for it in live_items])  # (P, n_live_opts)
                     mx_row = np.max(dB_a, axis=1)
                     mn_row = np.min(dB_a, axis=1)
                     hp_col = env.recipe_dir_plus[:, cj]
@@ -4282,7 +4354,17 @@ def _solve_rcot_lp_core(
                         nz = np.flatnonzero(row_v != 0.0)
                         if nz.size == 0:
                             continue
-                        r_sc = max(db_floor, float(np.max(np.abs(row_v[nz]))), hp_v)
+                        row_max = max(db_floor, float(np.max(np.abs(row_v[nz]))), hp_v)
+                        min_nz = float(np.min(np.abs(row_v[nz])))
+                        if hp_v > 0.0:
+                            min_nz = min(min_nz, hp_v)
+                        # Lift only the ~0.5% of rows with tiny entries < 1e-7 * row_max so HiGHS's 1e-9
+                        # small-matrix cutoff does not drop negative entries and spawn 1e15 dual rays!
+                        if min_nz < 1.0e-7 * row_max:
+                            lift = max(1.0, min(1000.0, (1.0e-7 * row_max) / max(min_nz, db_floor)))
+                            r_sc = row_max / lift
+                        else:
+                            r_sc = row_max
                         inv_r = 1.0 / r_sc
                         for kk in nz.tolist():
                             dp_rows.append(rp_cur)
@@ -4307,7 +4389,15 @@ def _solve_rcot_lp_core(
                         nz = np.flatnonzero(row_v != 0.0)
                         if nz.size == 0:
                             continue
-                        r_sc = max(db_floor, float(np.max(np.abs(row_v[nz]))), hm_v)
+                        row_max = max(db_floor, float(np.max(np.abs(row_v[nz]))), hm_v)
+                        min_nz = float(np.min(np.abs(row_v[nz])))
+                        if hm_v > 0.0:
+                            min_nz = min(min_nz, hm_v)
+                        if min_nz < 1.0e-7 * row_max:
+                            lift = max(1.0, min(1000.0, (1.0e-7 * row_max) / max(min_nz, db_floor)))
+                            r_sc = row_max / lift
+                        else:
+                            r_sc = row_max
                         inv_r = 1.0 / r_sc
                         for kk in nz.tolist():
                             dn_rows.append(rn_cur)
@@ -4404,6 +4494,9 @@ def _solve_rcot_lp_core(
         exp_cap = spec.expansion_cap_mask
         prot_fl = spec.protected_floor_mask
         bounds: list[tuple[float | None, float | None]] = [(0.0, None)] * (m_eff + k_aux)
+        if use_rec and dead_peer_mask.size == m_eff and bool(np.any(dead_peer_mask)):
+            for o_dead in np.flatnonzero(dead_peer_mask).tolist():
+                bounds[o_dead] = (0.0, 0.0)
 
         if is_common_mode:
             H_all_val = float(env.H_F_all) if env.H_F_all is not None else 0.0
@@ -5037,6 +5130,7 @@ def _solve_rcot_lp_core(
                                 sign_guard_scales=sign_guard_scales,
                                 r_fd_cert=p1_r_fd,
                                 r_lam_cert=p1_r_lam,
+                                dead_peer_mask=dead_peer_mask,
                             )
                             pricing_dual_err = d_err
                             pricing_min_rc = min_rc
@@ -5406,6 +5500,7 @@ def _solve_rcot_lp_core(
                         sign_guard_scales=sign_guard_scales,
                         r_fd_cert=rm_r_fd,
                         r_lam_cert=rm_r_lam,
+                        dead_peer_mask=dead_peer_mask,
                     )
                     if d_err <= tols.pricing_dual_check_tol:
                         # Check whether we already reached exact zero-rc or target optimality gap
@@ -5561,6 +5656,7 @@ def _solve_rcot_lp_core(
                 sign_guard_scales=sign_guard_scales,
                 r_fd_cert=rm_r_fd,
                 r_lam_cert=rm_r_lam,
+                dead_peer_mask=dead_peer_mask,
             )
             pricing_dual_err = d_err
             pricing_min_rc = min_rc
@@ -5786,12 +5882,16 @@ def solve_lexicographic_rcot_lp(
 
     def _build_stage2_spec(
         sr_primary: RcotSolveResult,
+        *,
+        rel_tol_override: float | None = None,
+        abs_tol_override: float | None = None,
     ) -> tuple[RcotLPProblemSpec, float, float, float]:
         assert sr_primary.reconstructed is not None
+        r_tol = lex_rel_tol if rel_tol_override is None else float(rel_tol_override)
         if spec.objective == "min_common_stretch":
             v1 = float(sr_primary.reconstructed.common_stretch_realized)
-            abs_t = 1.0e-7 if lock_abs_tol is None else float(lock_abs_tol)
-            ltol = abs_t + lex_rel_tol * max(1.0, abs(v1))
+            abs_t = (1.0e-7 if lock_abs_tol is None else float(lock_abs_tol)) if abs_tol_override is None else float(abs_tol_override)
+            ltol = abs_t + r_tol * max(1.0, abs(v1))
             lub = min(float(spec.common_stretch_cap), v1 + ltol) if spec.common_stretch_cap is not None else (v1 + ltol)
             if sec_obj == "min_recipe_turnover":
                 s2 = replace(
@@ -5822,8 +5922,8 @@ def solve_lexicographic_rcot_lp(
         p_i_loc = spec.objective_pressure_idx
         v1 = float(sr_primary.reconstructed.delta_pressures[p_i_loc])
         base_p = abs(float(model.baseline_pressure_totals[p_i_loc]))
-        abs_t = 1.0e-4 if lock_abs_tol is None else float(lock_abs_tol)
-        ltol = abs_t + lex_rel_tol * max(1.0, abs(v1), base_p)
+        abs_t = (1.0e-4 if lock_abs_tol is None else float(lock_abs_tol)) if abs_tol_override is None else float(abs_tol_override)
+        ltol = abs_t + r_tol * max(1.0, abs(v1), base_p)
         ubs = dict(spec.pressure_upper_bounds or {})
         lub = min(float(ubs[p_i_loc]), v1 + ltol) if p_i_loc in ubs else (v1 + ltol)
         ubs[p_i_loc] = lub
@@ -5876,16 +5976,55 @@ def solve_lexicographic_rcot_lp(
         vtol = tols.pressure_abs + tols.pressure_rel * max(1.0, base_p, abs(lub))
         return bool(v_p1 <= lub + vtol)
 
-    spec2, val1, lock_tol, lock_ub = _build_stage2_spec(sr1)
-    sr2, ctx2 = solve_rcot_lp(model, ctx1, env, spec2, **solve_kwargs)
-
-    # P1.1: If Stage 2 pricing expanded ctx1 -> ctx2, re-audit Stage 1 on the final library ctx2
-    # unconditionally UNLESS Stage 1 already has a full-library certificate within lock_tol!
-    # (Stage 2 may stay at D=val1 to optimize Stage 2 even if ctx2 permits a strictly smaller Stage 1 optimum.)
     extra_lp_solves = 0
     extra_p1_solves = 0
     extra_pricing_evals = 0
     extra_seconds = 0.0
+
+    def _solve_stage2_with_borderline_retry(
+        sr_prim: RcotSolveResult,
+        ctx_in: RcotActiveContext,
+        kw: dict[str, Any],
+    ) -> tuple[RcotSolveResult, RcotActiveContext, RcotLPProblemSpec, float, float, float]:
+        nonlocal extra_lp_solves, extra_p1_solves, extra_pricing_evals, extra_seconds
+        s2, v1, ltol, lub = _build_stage2_spec(sr_prim)
+        r2, c2 = solve_rcot_lp(model, ctx_in, env, s2, **kw)
+        # If Stage 2 fails with a borderline numerical infeasibility (e.g. a Stage-2 lazy cut
+        # shifting D* by ~1e-6 above Stage 1's 1e-7 lock while Stage 1 passed x1 >= -1e-6),
+        # retry ONCE with a slightly wider numerical lock (<= 5e-5 relative, still 20x tighter
+        # than validation obj_abs=1e-3 and strictly verified by _verify_lock + validate_rcot_solution).
+        if (
+            r2.status in ("infeasible_restricted", "infeasible_pricing_round_limit")
+            and ((not math.isfinite(r2.phase1_primal_obj)) or (0.0 <= r2.phase1_primal_obj <= 1.0e-4))
+            and lex_rel_tol < 5.0e-5
+        ):
+            retry_rel = max(2.0e-5, min(5.0e-5, 20.0 * (r2.phase1_primal_obj if math.isfinite(r2.phase1_primal_obj) else 1.0e-6)))
+            retry_abs = (
+                (max(1.0e-5, float(lock_abs_tol)) if lock_abs_tol is not None else 1.0e-5)
+                if spec.objective == "min_common_stretch"
+                else None
+            )
+            s2_r, v1_r, ltol_r, lub_r = _build_stage2_spec(
+                sr_prim, rel_tol_override=retry_rel, abs_tol_override=retry_abs,
+            )
+            if lub_r > lub + 1.0e-12:
+                extra_lp_solves += r2.internal_lp_solves
+                extra_p1_solves += r2.internal_phase1_solves
+                extra_pricing_evals += r2.internal_pricing_evals
+                extra_seconds += r2.solve_seconds
+                r2_try, c2_try = solve_rcot_lp(model, c2, env, s2_r, **kw)
+                if is_valid_primal_optimum(r2_try.status) and r2_try.reconstructed is not None:
+                    return r2_try, c2_try, s2_r, v1_r, ltol_r, lub_r
+                # Keep original failure counts accurate if retry also failed
+                r2, c2 = r2_try, c2_try
+                s2, v1, ltol, lub = s2_r, v1_r, ltol_r, lub_r
+        return r2, c2, s2, v1, ltol, lub
+
+    sr2, ctx2, spec2, val1, lock_tol, lock_ub = _solve_stage2_with_borderline_retry(sr1, ctx1, solve_kwargs)
+
+    # P1.1: If Stage 2 pricing expanded ctx1 -> ctx2, re-audit Stage 1 on the final library ctx2
+    # unconditionally UNLESS Stage 1 already has a full-library certificate within lock_tol!
+    # (Stage 2 may stay at D=val1 to optimize Stage 2 even if ctx2 permits a strictly smaller Stage 1 optimum.)
     stage1_reaudited = False
     stage1_already_certified_tight = bool(
         sr1.pricing_certified
@@ -5906,20 +6045,28 @@ def solve_lexicographic_rcot_lp(
             extra_p1_solves += sr1.internal_phase1_solves
             extra_pricing_evals += sr1.internal_pricing_evals
             extra_seconds += sr1.solve_seconds
-            new_spec2, new_val1, new_lock_tol, new_lock_ub = _build_stage2_spec(sr1_new)
+            _ns2, new_val1, new_lock_tol, new_lock_ub = _build_stage2_spec(sr1_new)
             sr1 = sr1_new
             ctx1 = ctx1_new
-            if new_val1 < val1 - lock_tol or (not is_valid_primal_optimum(sr2.status)):
+            sr2_exceeds_new = (
+                sr2.reconstructed is not None
+                and not _verify_lock(
+                    _extract_primary_secondary_vals(sr2.reconstructed)[0],
+                    min(lock_ub, new_val1 + lock_tol),
+                )
+            )
+            if new_val1 < val1 - lock_tol or (not is_valid_primal_optimum(sr2.status)) or sr2_exceeds_new:
                 extra_lp_solves += sr2.internal_lp_solves
                 extra_p1_solves += sr2.internal_phase1_solves
                 extra_pricing_evals += sr2.internal_pricing_evals
                 extra_seconds += sr2.solve_seconds
-                spec2, val1, lock_tol, lock_ub = new_spec2, new_val1, new_lock_tol, new_lock_ub
-                sr2, ctx2 = solve_rcot_lp(model, ctx1, env, spec2, **resync_kwargs)
+                sr2, ctx2, spec2, val1, lock_tol, lock_ub = _solve_stage2_with_borderline_retry(
+                    sr1, ctx1, resync_kwargs,
+                )
             else:
+                # Keep existing valid Stage 2 without shrinking lock_ub/lock_tol below what Stage 2 actually solved!
                 val1 = min(val1, new_val1)
-                lock_tol = min(lock_tol, new_lock_tol)
-                lock_ub = min(lock_ub, new_lock_ub)
+                lock_tol = max(lock_tol, lock_ub - val1)
         else:
             extra_lp_solves += sr1_new.internal_lp_solves
             extra_p1_solves += sr1_new.internal_phase1_solves
