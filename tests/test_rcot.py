@@ -419,7 +419,7 @@ def test_exact_symmetric_multi_pressure_sda_zero_residual() -> None:
     for pname in ("ghg", "deu"):
         obs = abs(float(sda["pressures"][pname]["obs"]))
         assert abs(float(sda["pressures"][pname]["residual"])) <= 1.0e-7 * max(1.0, obs)
-    assert HIGHS_SMALL_MATRIX_VALUE == 1.0e-12
+    assert HIGHS_SMALL_MATRIX_VALUE <= 1.0e-9
 
 
 def test_w_act_precomputed_slicing_and_per_source_nesting() -> None:
