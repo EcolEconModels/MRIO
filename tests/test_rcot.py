@@ -420,3 +420,49 @@ def test_exact_symmetric_multi_pressure_sda_zero_residual() -> None:
         obs = abs(float(sda["pressures"][pname]["obs"]))
         assert abs(float(sda["pressures"][pname]["residual"])) <= 1.0e-7 * max(1.0, obs)
     assert HIGHS_SMALL_MATRIX_VALUE == 1.0e-12
+
+
+def test_w_act_precomputed_slicing_and_per_source_nesting() -> None:
+    """Blocker regressions: unsliced/unsorted W_act_precomputed and per-source cap nesting."""
+    model, env, prim_mask = _toy_mrio(seed=53)
+    ctx_all = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES, max_peers_per_col=6,
+        min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    # Reverse active_cols + W_act and restrict to spatial-only where some columns drop out (high min_peer_output)
+    rev_cols = ctx_all.active_cols[::-1].copy()
+    rev_W = ctx_all.W_act[:, ::-1].copy()
+    ctx_sp_drop = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=(RECIPE_SOURCE_SPATIAL,), max_peers_per_col=6,
+        active_cols_override=rev_cols, W_act_precomputed=rev_W,
+        min_peer_output=float(np.median(model.x0)), min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    assert ctx_sp_drop.active_cols.size <= ctx_all.active_cols.size
+    assert ctx_sp_drop.W_act.shape == (model.x0.size, ctx_sp_drop.active_cols.size)
+    assert ctx_sp_drop.max_adjoint_residual <= 1.0e-9
+
+    # Exact per-source nesting under max_peers_per_col=6: every option in hist_only or spatial_only
+    # must match an option in ALL (same col_j and b_col within dedup tol)
+    ctx_hist = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=(RECIPE_SOURCE_HIST_SNAP, RECIPE_SOURCE_HIST_CONT), max_peers_per_col=6,
+        active_cols_override=ctx_all.active_cols, W_act_precomputed=ctx_all.W_act,
+        min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    ctx_spat = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=(RECIPE_SOURCE_SPATIAL,), max_peers_per_col=6,
+        active_cols_override=ctx_all.active_cols, W_act_precomputed=ctx_all.W_act,
+        min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    all_by_col: dict[int, list[np.ndarray]] = {}
+    for o in ctx_all.flat_peers:
+        all_by_col.setdefault(int(o.col_j), []).append(o.b_col)
+    for sub_ctx in (ctx_hist, ctx_spat):
+        for o in sub_ctx.flat_peers:
+            cands = all_by_col.get(int(o.col_j), [])
+            assert any(float(np.max(np.abs(o.b_col - b))) <= 1.0e-10 for b in cands), (
+                f"Option {o.option_id} on col {o.col_j} was crowded out of ALL library!"
+            )
