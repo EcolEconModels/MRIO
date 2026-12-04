@@ -710,8 +710,8 @@ def solve_adjoint_leontief_parallel(
         return np.zeros((n, 0), dtype=np.float64)
 
     A0_T = _cached_transpose_csr(A0)
-    # For 1-8 columns on a large MRIO (e.g., lazy cuts / frozen_dx), GMRES is ~4x faster than Neumann.
-    if n >= 500 and A0_T.nnz >= 1_000_000 and m <= 8:
+    # For 1-64 columns on a large MRIO (e.g., lazy cuts / frozen_dx / CG batch expansions), GMRES is ~4-6x faster than Neumann.
+    if n >= 500 and A0_T.nnz >= 1_000_000 and m <= 64:
         op = LinearOperator((n, n), matvec=lambda v: v - A0_T.dot(v), dtype=np.float64)
         krylov_rtol = tol / max(10.0, math.sqrt(float(n)))
 
@@ -2591,6 +2591,7 @@ def run_linprog_highs(
     b_eq: np.ndarray | None,
     bounds: Sequence[tuple[float | None, float | None]],
     prefer_ipm: bool = True,
+    skip_presolve: bool = False,
 ) -> Any:
     """Solve LP with HiGHS, explicitly validating fixed-variable and inconsistent-bound edge cases."""
     c_arr = np.asarray(c, dtype=np.float64).reshape(-1)
@@ -2648,28 +2649,34 @@ def run_linprog_highs(
     A_eq_r = A_eq.tocsc()[:, keep_idx].tocsr() if A_eq is not None else None
 
     if prefer_ipm:
-        res = linprog(
-            c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
-            method="highs-ipm",
-            options={
-                "presolve": True,
-                "ipm_optimality_tolerance": 1.0e-10,
-                "primal_feasibility_tolerance": 1.0e-9,
-                "dual_feasibility_tolerance": 1.0e-9,
-            },
-        )
-        if not res.success and int(res.status) != 2:
+        if not skip_presolve:
+            res = linprog(
+                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                method="highs-ipm",
+                options={
+                    "presolve": True,
+                    "ipm_optimality_tolerance": 1.0e-10,
+                    "primal_feasibility_tolerance": 1.0e-9,
+                    "dual_feasibility_tolerance": 1.0e-9,
+                    "time_limit": 45.0,
+                },
+            )
+        else:
+            res = OptimizeResult(success=False, status=4, message="Skipped presolve as requested.")
+        if not res.success and int(res.status) not in (2, 3):
+            # Try unpresolved IPM next: avoids HiGHS postsolve EKK stalls on dense real-EXIOBASE LPs
             res = linprog(
                 c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
                 method="highs-ipm",
                 options={
                     "presolve": False,
-                    "ipm_optimality_tolerance": 1.0e-10,
-                    "primal_feasibility_tolerance": 1.0e-9,
-                    "dual_feasibility_tolerance": 1.0e-9,
+                    "ipm_optimality_tolerance": 1.0e-9,
+                    "primal_feasibility_tolerance": 5.0e-9,
+                    "dual_feasibility_tolerance": 5.0e-9,
+                    "time_limit": 60.0,
                 },
             )
-        if not res.success and int(res.status) != 2:
+        if not res.success and int(res.status) not in (2, 3) and not skip_presolve:
             res = linprog(
                 c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
                 method="highs-ds",
@@ -2677,26 +2684,43 @@ def run_linprog_highs(
                     "presolve": True,
                     "primal_feasibility_tolerance": 1.0e-9,
                     "dual_feasibility_tolerance": 1.0e-9,
+                    "time_limit": 60.0,
                 },
             )
-    else:
-        res = linprog(
-            c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
-            method="highs-ds",
-            options={
-                "presolve": True,
-                "primal_feasibility_tolerance": 1.0e-9,
-                "dual_feasibility_tolerance": 1.0e-9,
-            },
-        )
-        if not res.success and int(res.status) != 2:
+        if not res.success and int(res.status) not in (2, 3):
             res = linprog(
                 c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
                 method="highs-ds",
                 options={
                     "presolve": False,
+                    "primal_feasibility_tolerance": 5.0e-9,
+                    "dual_feasibility_tolerance": 5.0e-9,
+                    "time_limit": 90.0,
+                },
+            )
+    else:
+        if not skip_presolve:
+            res = linprog(
+                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                method="highs-ds",
+                options={
+                    "presolve": True,
                     "primal_feasibility_tolerance": 1.0e-9,
                     "dual_feasibility_tolerance": 1.0e-9,
+                    "time_limit": 60.0,
+                },
+            )
+        else:
+            res = OptimizeResult(success=False, status=4, message="Skipped presolve as requested.")
+        if not res.success and int(res.status) not in (2, 3):
+            res = linprog(
+                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                method="highs-ds",
+                options={
+                    "presolve": False,
+                    "primal_feasibility_tolerance": 5.0e-9,
+                    "dual_feasibility_tolerance": 5.0e-9,
+                    "time_limit": 90.0,
                 },
             )
 
@@ -2763,6 +2787,7 @@ def reconstruct_highs_dual_audit(
 
     dual_obj = 0.0
     grad = np.zeros(n_full, dtype=np.float64)
+    grad_abs = np.zeros(n_full, dtype=np.float64)
     sign_viol = 0.0
 
     if A_eq is not None and b_eq is not None and b_eq.size > 0:
@@ -2774,6 +2799,7 @@ def reconstruct_highs_dual_audit(
             return math.nan, math.nan, math.nan
         dual_obj += float(np.dot(yeq, beq))
         grad += np.asarray(A_eq.T.dot(yeq), dtype=np.float64).reshape(-1)
+        grad_abs += np.asarray(np.abs(A_eq).T.dot(np.abs(yeq)), dtype=np.float64).reshape(-1)
 
     if A_ub is not None and b_ub is not None and b_ub.size > 0:
         if getattr(res, "ineqlin", None) is None or res.ineqlin.marginals is None:
@@ -2784,6 +2810,7 @@ def reconstruct_highs_dual_audit(
             return math.nan, math.nan, math.nan
         dual_obj += float(np.dot(yub, bub))
         grad += np.asarray(A_ub.T.dot(yub), dtype=np.float64).reshape(-1)
+        grad_abs += np.asarray(np.abs(A_ub).T.dot(np.abs(yub)), dtype=np.float64).reshape(-1)
         sign_viol = max(sign_viol, float(np.max(np.maximum(0.0, yub), initial=0.0)))
 
     for k in np.flatnonzero(keep_mask).tolist():
@@ -2800,7 +2827,12 @@ def reconstruct_highs_dual_audit(
             sign_viol = max(sign_viol, abs(float(sU[k])))
 
     if np.any(keep_mask):
-        stat_err = float(np.max(np.abs(c_arr[keep_mask] - (grad[keep_mask] + sL[keep_mask] + sU[keep_mask]))))
+        km = keep_mask
+        stat_denom = np.maximum(
+            1.0,
+            np.abs(c_arr[km]) + grad_abs[km] + np.abs(sL[km]) + np.abs(sU[km]),
+        )
+        stat_err = float(np.max(np.abs(c_arr[km] - (grad[km] + sL[km] + sU[km])) / stat_denom))
     else:
         stat_err = 0.0
     dual_feas_err = max(stat_err, sign_viol)
@@ -2818,13 +2850,28 @@ def _reconstruct_certified_dual_bound_with_rc(
     bounds: Sequence[tuple[float | None, float | None]],
     res: Any,
     valid_upper_bounds: np.ndarray | None = None,
-) -> tuple[float, float, float, float, int, np.ndarray | None]:
-    """Internal P0.4/P0-2 helper also returning exact projected reduced gradient ``r_vec``."""
+    x_act_eq_slice: tuple[int, int] | None = None,
+    x_act_var_slice: tuple[int, int] | None = None,
+    epigraph_ub_slices: Sequence[tuple[int, int]] | None = None,
+    lam_var_idx: int | None = None,
+) -> tuple[float, float, float, float, int, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Internal P0.4/P0-2 helper also returning exact projected ``(r_vec, y_eq_cert, y_ub_cert)``.
+
+    Performs two algebraically exact, full-library-sound dual-feasibility repairs when HiGHS
+    (or HiGHS's 1e-9 small-matrix drop) leaves tiny negative reduced costs on unbounded variables:
+    - Step A (``x_act_def`` equality shift): shifts equality multiplier ``y_eq[x_act_def] += min(0, r_x)``
+      so ``r_x_new >= 0`` identically on all ``x_act`` variables with zero upper-bound assumptions.
+    - Step B (epigraph ``theta`` rescaling when ``c == e_{idx_lam}``): absorbs any negative reduced
+      cost on unbounded epigraph-covered ``f_p/f_s`` variables into their zero-RHS epigraph row
+      ``f_k/sc - (h_k/sc) D <= 0`` (keeping ``y_ub <= 0``) and rescales ``(y_eq, y_ub)`` by exact
+      ``theta = 1 / (1 - r_D_new) in (0, 1]`` so ``r_D_theta >= 0`` identically.
+    Then evaluates exact weak duality using ONLY explicit LP bounds + unconditionally valid upper bounds.
+    """
     raw_dual, pd_gap, dfeas = reconstruct_highs_dual_audit(
         c=c, A_eq=A_eq, b_eq=b_eq, A_ub=A_ub, b_ub=b_ub, bounds=bounds, res=res,
     )
     if not (math.isfinite(raw_dual) and math.isfinite(dfeas)):
-        return math.nan, raw_dual, pd_gap, dfeas, 0, None
+        return math.nan, raw_dual, pd_gap, dfeas, 0, None, None, None
 
     c_arr = np.asarray(c, dtype=np.float64).reshape(-1)
     n_full = c_arr.size
@@ -2832,28 +2879,107 @@ def _reconstruct_certified_dual_bound_with_rc(
     if keep_mask is None:
         keep_mask = np.array([not (lo == 0.0 and hi == 0.0) for lo, hi in bounds], dtype=bool)
 
+    has_eq = A_eq is not None and b_eq is not None and b_eq.size > 0
+    has_ub = A_ub is not None and b_ub is not None and b_ub.size > 0
+    yeq = np.asarray(res.eqlin.marginals, dtype=np.float64).reshape(-1).copy() if has_eq else None
+    beq = np.asarray(b_eq, dtype=np.float64).reshape(-1) if has_eq else None
+    yub_neg = np.minimum(0.0, np.asarray(res.ineqlin.marginals, dtype=np.float64).reshape(-1)) if has_ub else None
+    bub = np.asarray(b_ub, dtype=np.float64).reshape(-1) if has_ub else None
+
+    if yeq is not None and not np.all(np.isfinite(yeq)):
+        return math.nan, raw_dual, pd_gap, dfeas, 0, None, None, None
+    if yub_neg is not None and not np.all(np.isfinite(yub_neg)):
+        return math.nan, raw_dual, pd_gap, dfeas, 0, None, None, None
+
+    def _compute_grad_and_r(
+        ye_cur: np.ndarray | None, yu_cur: np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        g = np.zeros(n_full, dtype=np.float64)
+        ga = np.zeros(n_full, dtype=np.float64)
+        if ye_cur is not None and A_eq is not None:
+            g += np.asarray(A_eq.T.dot(ye_cur), dtype=np.float64).reshape(-1)
+            ga += np.asarray(np.abs(A_eq).T.dot(np.abs(ye_cur)), dtype=np.float64).reshape(-1)
+        if yu_cur is not None and A_ub is not None:
+            g += np.asarray(A_ub.T.dot(yu_cur), dtype=np.float64).reshape(-1)
+            ga += np.asarray(np.abs(A_ub).T.dot(np.abs(yu_cur)), dtype=np.float64).reshape(-1)
+        return g, ga, c_arr - g
+
+    grad, grad_abs, r_vec = _compute_grad_and_r(yeq, yub_neg)
+
+    # Step A: Exact x_act_def equality-multiplier shift (r_x_new >= 0 identically!)
+    if (
+        yeq is not None
+        and x_act_eq_slice is not None
+        and x_act_var_slice is not None
+    ):
+        r0_x, r1_x = x_act_eq_slice
+        v0_x, v1_x = x_act_var_slice
+        if (r1_x - r0_x) == (v1_x - v0_x) and (r1_x - r0_x) > 0 and np.all(c_arr[v0_x:v1_x] == 0.0):
+            delta_x = np.minimum(0.0, r_vec[v0_x:v1_x])
+            if bool(np.any(delta_x < 0.0)):
+                yeq[r0_x:r1_x] += delta_x
+                if beq is not None:
+                    raw_dual += float(np.dot(delta_x, beq[r0_x:r1_x]))
+                grad, grad_abs, r_vec = _compute_grad_and_r(yeq, yub_neg)
+
+    # Step B: Exact zero-RHS epigraph dual absorption + theta rescaling (valid iff c == e_{lam_var_idx})
+    if (
+        yub_neg is not None
+        and bub is not None
+        and A_ub is not None
+        and lam_var_idx is not None
+        and epigraph_ub_slices
+        and 0 <= lam_var_idx < n_full
+        and bounds[lam_var_idx][0] == 0.0
+        and abs(float(c_arr[lam_var_idx]) - 1.0) <= 1.0e-15
+        and float(np.max(np.abs(np.delete(c_arr, lam_var_idx)), initial=0.0)) == 0.0
+    ):
+        A_ub_csr = A_ub if isinstance(A_ub, csr_matrix) else A_ub.tocsr()
+        yub_changed = False
+        for r0_e, r1_e in epigraph_ub_slices:
+            for ri in range(r0_e, r1_e):
+                if abs(float(bub[ri])) > 1.0e-15:
+                    continue
+                row_start = int(A_ub_csr.indptr[ri])
+                row_end = int(A_ub_csr.indptr[ri + 1])
+                if row_end - row_start != 2:
+                    continue
+                c0, c1 = int(A_ub_csr.indices[row_start]), int(A_ub_csr.indices[row_start + 1])
+                v0, v1 = float(A_ub_csr.data[row_start]), float(A_ub_csr.data[row_start + 1])
+                if c1 == lam_var_idx:
+                    var_k, a_var, a_lam = c0, v0, v1
+                elif c0 == lam_var_idx:
+                    var_k, a_var, a_lam = c1, v1, v0
+                else:
+                    continue
+                if a_var <= 0.0 or a_lam >= 0.0 or not keep_mask[var_k]:
+                    continue
+                _lo_k, hi_k = bounds[var_k]
+                if hi_k is not None and math.isfinite(float(hi_k)):
+                    continue
+                rk_e = float(r_vec[var_k])
+                if rk_e < 0.0:
+                    # Decreasing yub_neg[ri] by (-rk_e)/a_var > 0 keeps yub_neg <= 0 and sets r[var_k] = 0!
+                    yub_neg[ri] += rk_e / a_var
+                    yub_changed = True
+        if yub_changed:
+            grad, grad_abs, r_vec = _compute_grad_and_r(yeq, yub_neg)
+        r_lam = float(r_vec[lam_var_idx])
+        if r_lam < 0.0:
+            theta = 1.0 / (1.0 - r_lam)
+            if math.isfinite(theta) and 0.0 < theta < 1.0:
+                if yeq is not None:
+                    yeq *= theta
+                yub_neg *= theta
+                raw_dual *= theta
+                grad, grad_abs, r_vec = _compute_grad_and_r(yeq, yub_neg)
+
     d_cert = 0.0
-    grad = np.zeros(n_full, dtype=np.float64)
-    grad_abs = np.zeros(n_full, dtype=np.float64)
-    if A_eq is not None and b_eq is not None and b_eq.size > 0:
-        yeq = np.asarray(res.eqlin.marginals, dtype=np.float64).reshape(-1)
-        beq = np.asarray(b_eq, dtype=np.float64).reshape(-1)
-        if not np.all(np.isfinite(yeq)):
-            return math.nan, raw_dual, pd_gap, dfeas, 0, None
+    if yeq is not None and beq is not None:
         d_cert += float(np.dot(yeq, beq))
-        grad += np.asarray(A_eq.T.dot(yeq), dtype=np.float64).reshape(-1)
-        grad_abs += np.asarray(np.abs(A_eq).T.dot(np.abs(yeq)), dtype=np.float64).reshape(-1)
-
-    if A_ub is not None and b_ub is not None and b_ub.size > 0:
-        yub_neg = np.minimum(0.0, np.asarray(res.ineqlin.marginals, dtype=np.float64).reshape(-1))
-        bub = np.asarray(b_ub, dtype=np.float64).reshape(-1)
-        if not np.all(np.isfinite(yub_neg)):
-            return math.nan, raw_dual, pd_gap, dfeas, 0, None
+    if yub_neg is not None and bub is not None:
         d_cert += float(np.dot(yub_neg, bub))
-        grad += np.asarray(A_ub.T.dot(yub_neg), dtype=np.float64).reshape(-1)
-        grad_abs += np.asarray(np.abs(A_ub).T.dot(np.abs(yub_neg)), dtype=np.float64).reshape(-1)
 
-    r_vec = c_arr - grad
     unbounded_bad = 0
     for k in np.flatnonzero(keep_mask).tolist():
         rk = float(r_vec[k])
@@ -2879,8 +3005,37 @@ def _reconstruct_certified_dual_bound_with_rc(
                 unbounded_bad += 1
 
     if unbounded_bad > 0 or not math.isfinite(d_cert):
-        return math.nan, raw_dual, pd_gap, dfeas, unbounded_bad, r_vec
-    return d_cert, raw_dual, pd_gap, dfeas, 0, r_vec
+        return math.nan, raw_dual, pd_gap, dfeas, unbounded_bad, r_vec, yeq, yub_neg
+    return d_cert, raw_dual, pd_gap, dfeas, 0, r_vec, yeq, yub_neg
+
+
+def _wrap_certified_dual_res(
+    res: Any,
+    yeq_cert: np.ndarray | None,
+    yub_cert: np.ndarray | None,
+    r_vec_cert: np.ndarray | None = None,
+) -> Any:
+    """Return a lightweight non-mutating wrapper exposing certified ``(yeq_cert, yub_cert, r_vec_cert)`` to pricing."""
+    from types import SimpleNamespace
+
+    eq_ns = (
+        SimpleNamespace(marginals=yeq_cert)
+        if yeq_cert is not None
+        else getattr(res, "eqlin", None)
+    )
+    ub_ns = (
+        SimpleNamespace(marginals=yub_cert)
+        if yub_cert is not None
+        else getattr(res, "ineqlin", None)
+    )
+    return SimpleNamespace(
+        eqlin=eq_ns,
+        ineqlin=ub_ns,
+        full_lower_marginals=(
+            r_vec_cert if r_vec_cert is not None else getattr(res, "full_lower_marginals", None)
+        ),
+        full_upper_marginals=getattr(res, "full_upper_marginals", None),
+    )
 
 
 def reconstruct_certified_dual_bound(
@@ -2898,7 +3053,7 @@ def reconstruct_certified_dual_bound(
 
     Returns ``(dual_obj_certified, dual_obj_raw, primal_dual_gap, dual_feas_err, unbounded_neg_rc_count)``.
     """
-    d_cert, raw_dual, pd_gap, dfeas, unb_bad, _ = _reconstruct_certified_dual_bound_with_rc(
+    d_cert, raw_dual, pd_gap, dfeas, unb_bad, _, _, _ = _reconstruct_certified_dual_bound_with_rc(
         c=c, A_eq=A_eq, b_eq=b_eq, A_ub=A_ub, b_ub=b_ub,
         bounds=bounds, res=res, valid_upper_bounds=valid_upper_bounds,
     )
@@ -3245,7 +3400,14 @@ def _evaluate_rcot_pricing_audit(
                 + (c_rec + mu_rec + md) * opt.recipe_l1_dist
                 + ma
             )
-            max_act_dual_err = max(max_act_dual_err, abs(rc_f - float(lm_xi[o_i])))
+            term_scale = (
+                float(np.dot(np.abs(uw_eff), np.abs(opt.db_col)))
+                + abs(rc_direct)
+                + abs(c_rec + mu_rec + md) * opt.recipe_l1_dist
+                + abs(ma)
+            )
+            err_o = abs(rc_f - float(lm_xi[o_i])) / max(1.0, abs(rc_f), abs(float(lm_xi[o_i])), term_scale)
+            max_act_dual_err = max(max_act_dual_err, err_o)
             if rc_f < 0.0:
                 if opt.recipe_l1_dist <= 1.0e-12:
                     if rc_f < -1.0e-12:
@@ -3976,14 +4138,14 @@ def _solve_rcot_lp_core(
             eq_cursor += n_fr
 
         # 2a. Frozen delta-x cells: Delta x_i = 0 (x_{1,i} = x_{0,i}) with mandatory per-row scaling!
-        # Scale by row_inf * 1e-4 so tiny indirect coefficients (~1e-10) stay well above HiGHS's
-        # small_matrix_value=1e-9 drop cutoff while keeping row_inf <= 1e4 and duals O(10).
+        # Scale by row_inf * 1e-2 (L_inf = 100) so tiny indirect coefficients (~1e-11) stay above HiGHS's
+        # small_matrix_value=1e-9 drop cutoff while avoiding 1e4 postsolve/dual-ratio-test blow-ups.
         frdx_row_scales = np.empty(0, dtype=np.float64)
         if n_frdx > 0 and W_frdx_use is not None:
             M_fdx_xi, M_fdx_p, M_fdx_s = _project_matrix_on_context(model, cur_ctx, W_frdx_use, use_rec=use_rec)
             blk_fdx = _row_block(M_fdx_xi, M_fdx_p, M_fdx_s)
             row_inf = np.asarray(np.abs(blk_fdx).max(axis=1).toarray(), dtype=np.float64).reshape(-1)
-            frdx_row_scales = np.where(row_inf > 1.0e-12, np.maximum(1.0e-12, row_inf * 1.0e-4), 1.0)
+            frdx_row_scales = np.where(row_inf > 1.0e-12, np.maximum(1.0e-12, row_inf * 1.0e-2), 1.0)
             inv_sc = csr_matrix((1.0 / frdx_row_scales, (np.arange(n_frdx), np.arange(n_frdx))), shape=(n_frdx, n_frdx))
             eq_blocks.append(cast(csr_matrix, inv_sc @ blk_fdx))
             eq_rhs.append(np.zeros(n_frdx, dtype=np.float64))
@@ -4671,10 +4833,14 @@ def _solve_rcot_lp_core(
                                     vp1_valid_ub[:m_eff],
                                     np.where(pos_rd_v, B_tilde / np.maximum(cur_ctx.rec_dists, 1.0e-12), math.inf),
                                 )
-                        vp1_cert, vp1_raw, _, vp1_dfeas, vp1_unb = reconstruct_certified_dual_bound(
+                        x_act_eq_sl_vp1 = next(((r0, r1) for tag, r0, r1, _ in eq_meta if tag == "x_act_def"), None)
+                        x_act_var_sl_vp1 = (idx_x, idx_x + k_aux) if (use_rec and k_aux > 0) else None
+                        vp1_cert, vp1_raw, _, vp1_dfeas, vp1_unb, _, _, _ = _reconstruct_certified_dual_bound_with_rc(
                             c=c_vp1, A_eq=A_eq_vp1, b_eq=b_eq_vec,
                             A_ub=A_ub_vp1, b_ub=b_ub_vec, bounds=bnds_vp1, res=res_vp1,
                             valid_upper_bounds=vp1_valid_ub,
+                            x_act_eq_slice=x_act_eq_sl_vp1,
+                            x_act_var_slice=x_act_var_sl_vp1,
                         )
                         if vp1_unb > 0:
                             internal_phase1_solves += 1
@@ -4683,10 +4849,12 @@ def _solve_rcot_lp_core(
                                 A_eq=A_eq_vp1, b_eq=b_eq_vec, bounds=bnds_vp1, prefer_ipm=False,
                             )
                             if res_vp1_ds.success and res_vp1_ds.x is not None:
-                                c_ds, r_ds, _, f_ds, u_ds = reconstruct_certified_dual_bound(
+                                c_ds, r_ds, _, f_ds, u_ds, _, _, _ = _reconstruct_certified_dual_bound_with_rc(
                                     c=c_vp1, A_eq=A_eq_vp1, b_eq=b_eq_vec,
                                     A_ub=A_ub_vp1, b_ub=b_ub_vec, bounds=bnds_vp1, res=res_vp1_ds,
                                     valid_upper_bounds=vp1_valid_ub,
+                                    x_act_eq_slice=x_act_eq_sl_vp1,
+                                    x_act_var_slice=x_act_var_sl_vp1,
                                 )
                                 if u_ds == 0 and math.isfinite(c_ds):
                                     vp1_val = float(res_vp1_ds.fun)
@@ -4749,9 +4917,27 @@ def _solve_rcot_lp_core(
                     if res_p1.success and res_p1.x is not None:
                         p1_val = float(res_p1.fun)
                         phase1_primal_obj = p1_val
-                        pricing_checked = True
+                        if p1_val <= 1.0e-7:
+                            # Borderline presolve false-infeasible: Phase-I proved primal feasibility to <=1e-7.
+                            # Retry the original LP once without presolve and run full independent validation.
+                            internal_lp_solves += 1
+                            res_rec = run_linprog_highs(
+                                c=c_obj, A_ub=A_ub_mat, b_ub=b_ub_vec,
+                                A_eq=A_eq_mat, b_eq=b_eq_vec, bounds=bounds,
+                                prefer_ipm=used_ipm, skip_presolve=True,
+                            )
+                            if res_rec.success and res_rec.x is not None:
+                                res = res_rec
+                                is_infeas = False
+                                phase1_attempted = False
+                                pricing_checked = False
+                                phase1_primal_obj = math.nan
+                                phase1_dual_lb = math.nan
+                        if not res.success:
+                            pricing_checked = True
                         if (
-                            hasattr(res_p1, "eqlin") and res_p1.eqlin is not None
+                            (not res.success)
+                            and hasattr(res_p1, "eqlin") and res_p1.eqlin is not None
                             and hasattr(res_p1, "ineqlin") and res_p1.ineqlin is not None
                             and getattr(res_p1, "full_lower_marginals", None) is not None
                         ):
@@ -4768,10 +4954,14 @@ def _solve_rcot_lp_core(
                                         p1_valid_ub[:m_eff],
                                         np.where(pos_rd, B_tilde / np.maximum(cur_ctx.rec_dists, 1.0e-12), math.inf),
                                     )
-                            p1_dual_cert, p1_dual_obj, p1_pd_gap, p1_dfeas, p1_unb_neg, p1_r_vec = _reconstruct_certified_dual_bound_with_rc(
+                            x_act_eq_sl_p1 = next(((r0, r1) for tag, r0, r1, _ in eq_meta if tag == "x_act_def"), None)
+                            x_act_var_sl_p1 = (idx_x, idx_x + k_aux) if (use_rec and k_aux > 0) else None
+                            p1_dual_cert, p1_dual_obj, p1_pd_gap, p1_dfeas, p1_unb_neg, p1_r_vec, p1_yeq_c, p1_yub_c = _reconstruct_certified_dual_bound_with_rc(
                                 c=c_p1, A_eq=A_eq_p1, b_eq=b_eq_vec,
                                 A_ub=A_ub_p1, b_ub=b_ub_vec, bounds=bnds_p1, res=res_p1,
                                 valid_upper_bounds=p1_valid_ub,
+                                x_act_eq_slice=x_act_eq_sl_p1,
+                                x_act_var_slice=x_act_var_sl_p1,
                             )
                             # If IPM left tiny negative reduced cost on an unbounded variable, retry Phase-I with simplex
                             # to obtain a clean basic dual solution with r_k >= 0 on unbounded variables!
@@ -4787,16 +4977,20 @@ def _solve_rcot_lp_core(
                                     and hasattr(res_p1_ds, "ineqlin") and res_p1_ds.ineqlin is not None
                                     and getattr(res_p1_ds, "full_lower_marginals", None) is not None
                                 ):
-                                    c2, d2, g2, f2, u2, rv2 = _reconstruct_certified_dual_bound_with_rc(
+                                    c2, d2, g2, f2, u2, rv2, ye2, yu2 = _reconstruct_certified_dual_bound_with_rc(
                                         c=c_p1, A_eq=A_eq_p1, b_eq=b_eq_vec,
                                         A_ub=A_ub_p1, b_ub=b_ub_vec, bounds=bnds_p1, res=res_p1_ds,
                                         valid_upper_bounds=p1_valid_ub,
+                                        x_act_eq_slice=x_act_eq_sl_p1,
+                                        x_act_var_slice=x_act_var_sl_p1,
                                     )
                                     if u2 == 0 and math.isfinite(c2):
                                         res_p1 = res_p1_ds
                                         p1_val = float(res_p1.fun)
                                         phase1_primal_obj = p1_val
-                                        p1_dual_cert, p1_dual_obj, p1_pd_gap, p1_dfeas, p1_unb_neg, p1_r_vec = c2, d2, g2, f2, u2, rv2
+                                        p1_dual_cert, p1_dual_obj, p1_pd_gap, p1_dfeas, p1_unb_neg, p1_r_vec, p1_yeq_c, p1_yub_c = (
+                                            c2, d2, g2, f2, u2, rv2, ye2, yu2
+                                        )
                             p1_incons_tol = tols.bound_inconsistency_tol * max(1.0, abs(p1_val))
                             dual_ok_p1 = (
                                 p1_unb_neg == 0
@@ -4808,9 +5002,14 @@ def _solve_rcot_lp_core(
                             p1_base = p1_dual_cert if dual_ok_p1 else math.nan
                             p1_r_fd = p1_r_vec[idx_pp : idx_sn + n_s] if (p1_r_vec is not None and dual_ok_p1) else None
                             p1_r_lam = float(p1_r_vec[idx_lam]) if (p1_r_vec is not None and dual_ok_p1 and has_lam_var) else None
+                            res_p1_pricing = (
+                                _wrap_certified_dual_res(res_p1, p1_yeq_c, p1_yub_c, p1_r_vec)
+                                if dual_ok_p1
+                                else res_p1
+                            )
                             internal_pricing_evals += 1
                             d_err, min_rc, neg_cnt, eta_max, p1_lag_lb, cands, eta_cands = _evaluate_rcot_pricing_audit(
-                                model, cur_ctx, env, spec, res=res_p1, recon_x1=None,
+                                model, cur_ctx, env, spec, res=res_p1_pricing, recon_x1=None,
                                 phase1_mode=True, pr_row_scales=pr_row_scales,
                                 eq_meta=eq_meta, ub_meta=ub_meta,
                                 lazy_cut_cells=lazy_cut_cells, lazy_zero_cells=lazy_zero_cells,
@@ -4922,29 +5121,30 @@ def _solve_rcot_lp_core(
                                 cur_ctx,
                             )
 
-            status = "infeasible_restricted" if is_infeas else f"solver_failed:{res.message}"
-            return (
-                RcotSolveResult(
-                    status=status, objective_value=math.nan,
-                    xi_opt=np.zeros(m_peer), dF_primary=np.zeros(n_p), dF_secondary=np.zeros(n_s),
-                    primary_stretch_opt=math.nan, reconstructed=None, validation=None,
-                    lazy_cut_rounds=total_lazy_rounds,
-                    lazy_cuts_added=len(lazy_cut_cells) + len(lazy_zero_cells),
-                    pricing_checked=pricing_checked, pricing_certified=pricing_certified,
-                    pricing_dual_check_err=pricing_dual_err, pricing_min_reduced_cost=pricing_min_rc,
-                    pricing_neg_rc_count=pricing_neg_rc_count, pricing_rounds=pricing_rounds,
-                    pricing_added_cols=pricing_added, active_cols_final=k_act,
-                    active_nonbaseline_options=0, solve_seconds=perf_counter() - t0,
-                    peak_rss_mb=_peak_rss_mb(),
-                    pricing_eta_max=pricing_eta_max,
-                    phase1_primal_obj=phase1_primal_obj,
-                    phase1_dual_lower_bound=phase1_dual_lb,
-                    internal_lp_solves=internal_lp_solves,
-                    internal_phase1_solves=internal_phase1_solves,
-                    internal_pricing_evals=internal_pricing_evals,
-                ),
-                cur_ctx,
-            )
+            if not res.success:
+                status = "infeasible_restricted" if is_infeas else f"solver_failed:{res.message}"
+                return (
+                    RcotSolveResult(
+                        status=status, objective_value=math.nan,
+                        xi_opt=np.zeros(m_peer), dF_primary=np.zeros(n_p), dF_secondary=np.zeros(n_s),
+                        primary_stretch_opt=math.nan, reconstructed=None, validation=None,
+                        lazy_cut_rounds=total_lazy_rounds,
+                        lazy_cuts_added=len(lazy_cut_cells) + len(lazy_zero_cells),
+                        pricing_checked=pricing_checked, pricing_certified=pricing_certified,
+                        pricing_dual_check_err=pricing_dual_err, pricing_min_reduced_cost=pricing_min_rc,
+                        pricing_neg_rc_count=pricing_neg_rc_count, pricing_rounds=pricing_rounds,
+                        pricing_added_cols=pricing_added, active_cols_final=k_act,
+                        active_nonbaseline_options=0, solve_seconds=perf_counter() - t0,
+                        peak_rss_mb=_peak_rss_mb(),
+                        pricing_eta_max=pricing_eta_max,
+                        phase1_primal_obj=phase1_primal_obj,
+                        phase1_dual_lower_bound=phase1_dual_lb,
+                        internal_lp_solves=internal_lp_solves,
+                        internal_phase1_solves=internal_phase1_solves,
+                        internal_pricing_evals=internal_pricing_evals,
+                    ),
+                    cur_ctx,
+                )
 
         raw_x = np.asarray(res.x, dtype=np.float64)
         sol = np.maximum(raw_x, 0.0)
@@ -5013,38 +5213,21 @@ def _solve_rcot_lp_core(
                     np.where(pos_rd, B_tilde / np.maximum(cur_ctx.rec_dists, 1.0e-12), math.inf),
                 )
 
-        rm_dual_cert, rm_dual_obj, rm_pd_gap, rm_dfeas, rm_unb_neg, rm_r_vec = _reconstruct_certified_dual_bound_with_rc(
+        x_act_eq_sl = next(((r0, r1) for tag, r0, r1, _ in eq_meta if tag == "x_act_def"), None)
+        x_act_var_sl = (idx_x, idx_x + k_aux) if (use_rec and k_aux > 0) else None
+        epigraph_ub_sl = (
+            [(r0, r1) for tag, r0, r1, _ in ub_meta if tag in ("pr_p_lam", "pr_n_lam", "sec_p_lam", "sec_n_lam")]
+            if has_lam_var
+            else None
+        )
+        rm_dual_cert, rm_dual_obj, rm_pd_gap, rm_dfeas, rm_unb_neg, rm_r_vec, rm_yeq_c, rm_yub_c = _reconstruct_certified_dual_bound_with_rc(
             c=c_obj, A_eq=A_eq_mat, b_eq=b_eq_vec, A_ub=A_ub_mat, b_ub=b_ub_vec,
             bounds=bounds, res=res, valid_upper_bounds=opt_valid_ub,
+            x_act_eq_slice=x_act_eq_sl,
+            x_act_var_slice=x_act_var_sl,
+            epigraph_ub_slices=epigraph_ub_sl,
+            lam_var_idx=idx_lam if has_lam_var else None,
         )
-        # P1-4: If IPM left tiny negative reduced costs on any unbounded variable, retry once with dual simplex
-        # to obtain an exact basic dual solution with r_k >= 0 on unbounded variables!
-        if enable_pricing and rm_unb_neg > 0 and used_ipm:
-            internal_lp_solves += 1
-            res_ds = run_linprog_highs(
-                c=c_obj, A_ub=A_ub_mat, b_ub=b_ub_vec,
-                A_eq=A_eq_mat, b_eq=b_eq_vec, bounds=bounds, prefer_ipm=False,
-            )
-            if (
-                res_ds.success and res_ds.x is not None
-                and hasattr(res_ds, "eqlin") and res_ds.eqlin is not None
-                and hasattr(res_ds, "ineqlin") and res_ds.ineqlin is not None
-                and getattr(res_ds, "full_lower_marginals", None) is not None
-            ):
-                c2, d2, g2, f2, u2, rv2 = _reconstruct_certified_dual_bound_with_rc(
-                    c=c_obj, A_eq=A_eq_mat, b_eq=b_eq_vec, A_ub=A_ub_mat, b_ub=b_ub_vec,
-                    bounds=bounds, res=res_ds, valid_upper_bounds=opt_valid_ub,
-                )
-                if u2 == 0 and math.isfinite(c2):
-                    res = res_ds
-                    raw_x = np.asarray(res.x, dtype=np.float64)
-                    sol = np.maximum(raw_x, 0.0)
-                    xi_opt = sol[:m_eff] * S if use_rec else np.zeros(m_peer, dtype=np.float64)
-                    dF_p = (sol[idx_pp:idx_pn] - sol[idx_pn:idx_sp]) * S
-                    dF_s = (sol[idx_sp:idx_sn] - sol[idx_sn : idx_sn + n_s]) * S
-                    lam_val = float(sol[idx_lam]) if has_lam_var else math.nan
-                    tau_val = float(sol[idx_tau]) if has_tau_var else None
-                    rm_dual_cert, rm_dual_obj, rm_pd_gap, rm_dfeas, rm_unb_neg, rm_r_vec = c2, d2, g2, f2, u2, rv2
 
         rm_incons_tol = tols.bound_inconsistency_tol * max(1.0, abs(float(res.fun)))
         rm_dual_ok = (
@@ -5056,9 +5239,14 @@ def _solve_rcot_lp_core(
             and rm_dual_cert <= float(res.fun) + rm_incons_tol
             and rm_dual_obj <= float(res.fun) + rm_incons_tol
         )
-        rm_dual_base = min(rm_dual_cert, rm_dual_obj) if rm_dual_ok else math.nan
+        rm_dual_base = rm_dual_cert if rm_dual_ok else math.nan
         rm_r_fd = rm_r_vec[idx_pp : idx_sn + n_s] if (rm_r_vec is not None and rm_dual_ok) else None
         rm_r_lam = float(rm_r_vec[idx_lam]) if (rm_r_vec is not None and rm_dual_ok and has_lam_var) else None
+        res_for_pricing = (
+            _wrap_certified_dual_res(res, rm_yeq_c, rm_yub_c, rm_r_vec)
+            if rm_dual_ok
+            else res
+        )
         va0 = float(np.sum(model.y0_bal))
 
         def _lp_dual_to_objective_bound(
@@ -5119,35 +5307,26 @@ def _solve_rcot_lp_core(
                 return raw_db, max(0.0, raw_db - primal_val)
             return math.nan, math.nan
 
-        def _lp_primal_units(
-            *,
-            _lam_val: float = lam_val,
-            _tau_val: float | None = tau_val,
-            _pr_vecs: Sequence[np.ndarray] = pr_vecs,
-            _sol: np.ndarray = sol,
-            _dF_p: np.ndarray = dF_p,
-            _dF_s: np.ndarray = dF_s,
-            _va0: float = va0,
-        ) -> float:
+        def _lp_primal_units() -> float:
             if spec.objective in ("min_primary_stretch", "min_common_stretch"):
-                return _lam_val
+                return lam_val
             if spec.objective == "min_recipe_turnover":
                 if not use_rec or env.H_rec_all <= 0.0:
                     return 0.0
-                return float(np.dot(cur_ctx.rec_dists, _sol[:m_eff])) * S / env.H_rec_all
+                return float(np.dot(cur_ctx.rec_dists, sol[:m_eff])) * S / env.H_rec_all
             if spec.objective == "min_pressure":
                 p_i_loc = spec.objective_pressure_idx
-                return float(np.dot(_pr_vecs[p_i_loc], _sol)) * S
+                return float(np.dot(pr_vecs[p_i_loc], sol)) * S
             if spec.objective == "max_va":
-                return (float(np.sum(_dF_p) + np.sum(_dF_s)) / _va0) if abs(_va0) > 1.0e-12 else 0.0
+                return (float(np.sum(dF_p) + np.sum(dF_s)) / va0) if abs(va0) > 1.0e-12 else 0.0
             if spec.objective == "max_tau":
-                return float(_tau_val) if _tau_val is not None else math.nan
+                return float(tau_val) if tau_val is not None else math.nan
             pid_obj_loc = int(spec.objective_product_idx)
             if ctx.primary_product_mask[pid_obj_loc]:
                 k_obj_loc = int(np.flatnonzero(p_idx == pid_obj_loc)[0])
-                return float(_dF_p[k_obj_loc])
+                return float(dF_p[k_obj_loc])
             k_obj_loc = int(np.flatnonzero(s_idx == pid_obj_loc)[0])
-            return float(_dF_s[k_obj_loc])
+            return float(dF_s[k_obj_loc])
 
         # Fast intermediate pricing path: skip full A_1 build + Collatz-Wielandt when continuing to price!
         # Full independent reconstruction + Collatz-Wielandt + validation STILL runs unconditionally before return.
@@ -5199,7 +5378,7 @@ def _solve_rcot_lp_core(
                     )
                     internal_pricing_evals += 1
                     d_err, min_rc, neg_cnt, eta_max, lag_dual, cands, eta_cands = _evaluate_rcot_pricing_audit(
-                        model, cur_ctx, env, spec, res=res, recon_x1=x1_fast,
+                        model, cur_ctx, env, spec, res=res_for_pricing, recon_x1=x1_fast,
                         phase1_mode=False, pr_row_scales=pr_row_scales,
                         eq_meta=eq_meta, ub_meta=ub_meta,
                         lazy_cut_cells=lazy_cut_cells, lazy_zero_cells=lazy_zero_cells,
@@ -5249,6 +5428,59 @@ def _solve_rcot_lp_core(
                                     pricing_added += n_added
                                     pricing_rounds += 1
                                     continue
+
+        # P1-1 / P1-4: On ANY terminating round (early convergence at neg_cnt==0, empty pool,
+        # pricing_rounds >= max_pricing_rounds, or not use_rec), if IPM still lacks a certified dual
+        # bound (rm_unb_neg > 0 or not rm_dual_ok) even after Step A/B repair, retry once with dual
+        # simplex BEFORE final reconstruction & pricing audit — zero DS cost on expanding rounds!
+        if enable_pricing and (rm_unb_neg > 0 or not rm_dual_ok) and used_ipm:
+            internal_lp_solves += 1
+            res_ds = run_linprog_highs(
+                c=c_obj, A_ub=A_ub_mat, b_ub=b_ub_vec,
+                A_eq=A_eq_mat, b_eq=b_eq_vec, bounds=bounds, prefer_ipm=False,
+            )
+            if (
+                res_ds.success and res_ds.x is not None
+                and hasattr(res_ds, "eqlin") and res_ds.eqlin is not None
+                and hasattr(res_ds, "ineqlin") and res_ds.ineqlin is not None
+                and getattr(res_ds, "full_lower_marginals", None) is not None
+            ):
+                c2, d2, g2, f2, u2, rv2, ye2, yu2 = _reconstruct_certified_dual_bound_with_rc(
+                    c=c_obj, A_eq=A_eq_mat, b_eq=b_eq_vec, A_ub=A_ub_mat, b_ub=b_ub_vec,
+                    bounds=bounds, res=res_ds, valid_upper_bounds=opt_valid_ub,
+                    x_act_eq_slice=x_act_eq_sl,
+                    x_act_var_slice=x_act_var_sl,
+                    epigraph_ub_slices=epigraph_ub_sl,
+                    lam_var_idx=idx_lam if has_lam_var else None,
+                )
+                incons2 = tols.bound_inconsistency_tol * max(1.0, abs(float(res_ds.fun)))
+                ok2 = (
+                    u2 == 0
+                    and math.isfinite(c2)
+                    and math.isfinite(d2)
+                    and math.isfinite(f2)
+                    and f2 <= 1.0e-4
+                    and c2 <= float(res_ds.fun) + incons2
+                    and d2 <= float(res_ds.fun) + incons2
+                )
+                if ok2:
+                    res = res_ds
+                    raw_x = np.asarray(res.x, dtype=np.float64)
+                    sol = np.maximum(raw_x, 0.0)
+                    xi_opt = sol[:m_eff] * S if use_rec else np.zeros(m_peer, dtype=np.float64)
+                    dF_p = (sol[idx_pp:idx_pn] - sol[idx_pn:idx_sp]) * S
+                    dF_s = (sol[idx_sp:idx_sn] - sol[idx_sn : idx_sn + n_s]) * S
+                    lam_val = float(sol[idx_lam]) if has_lam_var else math.nan
+                    tau_val = float(sol[idx_tau]) if has_tau_var else None
+                    rm_dual_cert, rm_dual_obj, rm_pd_gap, rm_dfeas, rm_unb_neg, rm_r_vec, rm_yeq_c, rm_yub_c = (
+                        c2, d2, g2, f2, u2, rv2, ye2, yu2
+                    )
+                    rm_dual_ok = True
+                    rm_dual_base = rm_dual_cert
+                    rm_r_fd = rm_r_vec[idx_pp : idx_sn + n_s] if rm_r_vec is not None else None
+                    rm_r_lam = float(rm_r_vec[idx_lam]) if (rm_r_vec is not None and has_lam_var) else None
+                    res_for_pricing = _wrap_certified_dual_res(res, rm_yeq_c, rm_yub_c, rm_r_vec)
+                    can_price_this_round = bool(enable_pricing and use_rec)
 
         # FULL INDEPENDENT RECONSTRUCTION (always executed on every returned state!)
         if use_rec and A0_csc_cached is None:
@@ -5301,7 +5533,7 @@ def _solve_rcot_lp_core(
             pricing_checked = True
             internal_pricing_evals += 1
             d_err, min_rc, neg_cnt, eta_max, lag_dual, cands, eta_cands = _evaluate_rcot_pricing_audit(
-                model, cur_ctx, env, spec, res=res, recon_x1=recon.x1,
+                model, cur_ctx, env, spec, res=res_for_pricing, recon_x1=recon.x1,
                 phase1_mode=False, pr_row_scales=pr_row_scales,
                 eq_meta=eq_meta, ub_meta=ub_meta,
                 lazy_cut_cells=lazy_cut_cells, lazy_zero_cells=lazy_zero_cells,

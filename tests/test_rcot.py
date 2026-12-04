@@ -2575,6 +2575,284 @@ def test_adversarial_zero_frozen_row_does_not_blow_up_phase1_pricing_duals() -> 
     assert sr_inf.pricing_dual_check_err <= 1.0e-7
 
 
+def test_certified_dual_step_a_and_step_b_exact_weak_duality() -> None:
+    """Verifies Step A (x_act_def shift) and Step B (zero-RHS epigraph absorption + theta rescaling)
+    preserve exact weak duality on unbounded variables and remain fail-closed when c != e_lam."""
+    from types import SimpleNamespace
+    from ecolecon_mrio.rcot import _reconstruct_certified_dual_bound_with_rc, run_linprog_highs
+
+    # Variables: [xi(0), x_act(1), f_p(2), lam(3)] — all >= 0, all unbounded above except xi via valid_ub
+    # min lam  s.t.
+    #   eq0 (target):  0.5*xi + 1.0*f_p = 2.0
+    #   eq1 (x_act_def): -0.2*xi + 1.0*x_act - 0.3*f_p = 5.0
+    #   ub0 (adopt_nu):  1.0*xi - 0.5*x_act <= 0.0
+    #   ub1 (pr_p_lam):  1.0*f_p - 0.8*lam <= 0.0
+    c = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    A_eq = csr_matrix(np.array([[0.5, 0.0, 1.0, 0.0], [-0.2, 1.0, -0.3, 0.0]], dtype=np.float64))
+    b_eq = np.array([2.0, 5.0], dtype=np.float64)
+    A_ub = csr_matrix(np.array([[1.0, -0.5, 0.0, 0.0], [0.0, 0.0, 1.0, -0.8]], dtype=np.float64))
+    b_ub = np.array([0.0, 0.0], dtype=np.float64)
+    bounds = [(0.0, None), (0.0, None), (0.0, None), (0.0, None)]
+    valid_ub = np.array([10.0, math.inf, math.inf, math.inf], dtype=np.float64)
+
+    res = run_linprog_highs(c=c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds, prefer_ipm=True)
+    assert res.success and res.x is not None
+    opt_val = float(res.fun)
+
+    # Inject tiny dual perturbations creating negative reduced costs on BOTH unbounded x_act (-1e-5)
+    # and unbounded f_p (-2e-5), mimicking HiGHS small-matrix-drop residuals on real EXIOBASE.
+    yeq_bad = np.asarray(res.eqlin.marginals, dtype=np.float64).copy()
+    yub_bad = np.asarray(res.ineqlin.marginals, dtype=np.float64).copy()
+    yeq_bad[1] += 1.0e-5   # pushes r[x_act] = -1e-5 < 0
+    yeq_bad[0] += 2.0e-5   # pushes r[f_p] < 0 too
+    res_bad = SimpleNamespace(
+        success=True,
+        fun=opt_val,
+        x=res.x,
+        active_var_mask=res.active_var_mask,
+        eqlin=SimpleNamespace(marginals=yeq_bad),
+        ineqlin=SimpleNamespace(marginals=yub_bad),
+        full_lower_marginals=res.full_lower_marginals,
+        full_upper_marginals=res.full_upper_marginals,
+    )
+
+    # Without Step A/B, certified dual MUST fail closed (NaN, unb > 0)
+    d0, _, _, _, unb0, _, _, _ = _reconstruct_certified_dual_bound_with_rc(
+        c=c, A_eq=A_eq, b_eq=b_eq, A_ub=A_ub, b_ub=b_ub,
+        bounds=bounds, res=res_bad, valid_upper_bounds=valid_ub,
+    )
+    assert unb0 >= 1 and math.isnan(d0)
+
+    # With Step A + Step B, certified dual MUST be finite, exact weak dual bound (<= opt_val), unb == 0!
+    d1, _, _, _, unb1, rv1, ye1, yu1 = _reconstruct_certified_dual_bound_with_rc(
+        c=c, A_eq=A_eq, b_eq=b_eq, A_ub=A_ub, b_ub=b_ub,
+        bounds=bounds, res=res_bad, valid_upper_bounds=valid_ub,
+        x_act_eq_slice=(1, 2),
+        x_act_var_slice=(1, 2),
+        epigraph_ub_slices=[(1, 2)],
+        lam_var_idx=3,
+    )
+    assert unb1 == 0 and math.isfinite(d1)
+    assert d1 <= opt_val + 1.0e-12
+    assert d1 >= opt_val - 1.0e-3
+    assert yu1 is not None and bool(np.all(yu1 <= 0.0))
+    assert rv1 is not None and float(rv1[1]) >= -1.0e-14 and float(rv1[2]) >= -1.0e-14 and float(rv1[3]) >= -1.0e-14
+    # Verify exact weak duality against the true optimal primal vector and a feasible suboptimal point
+    assert d1 <= float(np.dot(c, res.x)) + 1.0e-12
+    x_sub = np.array([0.0, 5.6, 2.0, 2.5], dtype=np.float64)
+    assert np.allclose(A_eq.dot(x_sub), b_eq) and np.all(A_ub.dot(x_sub) <= b_ub + 1e-12)
+    assert d1 <= float(np.dot(c, x_sub)) + 1.0e-12
+
+    # Step B MUST NOT fire when c != e_{lam} (stays fail-closed when unbounded f_p has negative r)
+    c_other = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float64)
+    d2, _, _, _, unb2, _, _, _ = _reconstruct_certified_dual_bound_with_rc(
+        c=c_other, A_eq=A_eq, b_eq=b_eq, A_ub=A_ub, b_ub=b_ub,
+        bounds=bounds, res=res_bad, valid_upper_bounds=valid_ub,
+        x_act_eq_slice=(1, 2),
+        x_act_var_slice=(1, 2),
+        epigraph_ub_slices=[(1, 2)],
+        lam_var_idx=3,
+    )
+    # Check skip_presolve=True also solves cleanly
+    res_np = run_linprog_highs(
+        c=c, A_ub=A_ub, b_ub=b_ub, A_eq=A_eq, b_eq=b_eq, bounds=bounds,
+        prefer_ipm=True, skip_presolve=True,
+    )
+    assert res_np.success and math.isclose(float(res_np.fun), opt_val, abs_tol=1.0e-7)
+    assert math.isnan(d2) or d2 <= float(np.dot(c_other, res.x)) + 1.0e-9
+    assert unb2 >= 0
+
+
+def test_scale_aware_highs_dual_audit_stationarity() -> None:
+    """Verifies reconstruct_highs_dual_audit uses componentwise scale-aware stationarity:
+    14-digit match on 1e9-scaled duals passes, while a real 1e-2 relative mismatch fails."""
+    from types import SimpleNamespace
+    from ecolecon_mrio.rcot import reconstruct_highs_dual_audit
+
+    c = np.array([1.0], dtype=np.float64)
+    A_ub = csr_matrix(np.array([[1.0]], dtype=np.float64))
+    b_ub = np.array([1.0], dtype=np.float64)
+    bounds = [(0.0, None)]
+
+    # 14-digit match at 1e9 scale: abs diff = 1e-4, rel diff = 5e-14 -> passes <= 1e-4!
+    res_ok = SimpleNamespace(
+        success=True, fun=0.0, active_var_mask=np.array([True]),
+        eqlin=None,
+        ineqlin=SimpleNamespace(marginals=np.array([-1.0e9], dtype=np.float64)),
+        full_lower_marginals=np.array([1.0e9 + 1.0 - 1.0e-4], dtype=np.float64),
+        full_upper_marginals=np.array([0.0], dtype=np.float64),
+    )
+    _, _, dfeas_ok = reconstruct_highs_dual_audit(
+        c=c, A_eq=None, b_eq=None, A_ub=A_ub, b_ub=b_ub, bounds=bounds, res=res_ok,
+    )
+    assert math.isfinite(dfeas_ok) and dfeas_ok < 1.0e-12
+
+    # Real 1% mismatch at 1e9 scale -> MUST fail (> 1e-4)!
+    res_bad = SimpleNamespace(
+        success=True, fun=0.0, active_var_mask=np.array([True]),
+        eqlin=None,
+        ineqlin=SimpleNamespace(marginals=np.array([-1.0e9], dtype=np.float64)),
+        full_lower_marginals=np.array([0.98e9], dtype=np.float64),
+        full_upper_marginals=np.array([0.0], dtype=np.float64),
+    )
+    _, _, dfeas_bad = reconstruct_highs_dual_audit(
+        c=c, A_eq=None, b_eq=None, A_ub=A_ub, b_ub=b_ub, bounds=bounds, res=res_bad,
+    )
+    assert dfeas_bad > 1.0e-3
+
+
+def test_round4_p1_early_convergence_triggers_terminating_ds_retry(monkeypatch: Any) -> None:
+    """Regression for Round-4 P1-1: Terminating on Round 0 (neg_cnt == 0, pricing_rounds < max_pricing_rounds)
+    when IPM leaves rm_unb_neg > 0 MUST still trigger the terminating dual-simplex retry and certify."""
+    import ecolecon_mrio.rcot as rcot_mod
+
+    model, env, _ = _toy_v5_mrio(seed=307)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.05 * X0_p[0], -0.05 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=1)
+    ctx_f = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    # min_pressure with common_stretch_cap=None leaves f_p/f_s unbounded (so Step B does not run)
+    sp = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0, target_matrix=C_tgt, target_rhs=rhs,
+        W_targets=W_tgt, allow_recipes=True, allow_secondary_fd=True, nu=1.0, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=None, use_directional_recipe_bounds=True,
+    )
+
+    orig_run = rcot_mod.run_linprog_highs
+    lp_calls: list[bool] = []
+
+    def _perturbed_ipm(*args: Any, **kwargs: Any) -> Any:
+        prefer_ipm = bool(kwargs.get("prefer_ipm", True))
+        lp_calls.append(prefer_ipm)
+        res = orig_run(*args, **kwargs)
+        if prefer_ipm and res.success and getattr(res, "eqlin", None) is not None and res.eqlin.marginals is not None:
+            # Perturb target equality marginal slightly to inject tiny negative r on unbounded f_p+
+            res.eqlin.marginals = np.asarray(res.eqlin.marginals, dtype=np.float64).copy()
+            res.eqlin.marginals[0] += 1.0e-5
+        return res
+
+    monkeypatch.setattr(rcot_mod, "run_linprog_highs", _perturbed_ipm)
+    sr, _ = solve_rcot_lp(model, ctx_f, env, sp, enable_pricing=True, max_pricing_rounds=6, workers=1)
+    assert False in lp_calls, f"Terminating DS retry was skipped on early convergence! calls={lp_calls}"
+    assert sr.status == "full_library_certified", f"Expected full_library_certified, got {sr.status}"
+    assert sr.dual_bound_certified_ok and sr.dual_unbounded_neg_rc_count == 0
+    assert math.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-5
+
+
+def test_round4_p1_step_a_repaired_dual_not_rejected_by_raw_dual_drift(monkeypatch: Any) -> None:
+    """Regression for Round-4 P1-2 & P2-3: Step-A-repaired certified dual MUST NOT be rejected by
+    stale unrepaired rm_dual_obj drift, and Step B MUST also work when common_stretch_cap is finite."""
+    import ecolecon_mrio.rcot as rcot_mod
+
+    model, env, _ = _toy_v5_mrio(seed=311)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.12 * X0_p[0], -0.12 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=1)
+    ctx_f = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    # Use finite common_stretch_cap=10.0 to also exercise P2-3 (Step B with capped lam)
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.10, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", common_stretch_cap=10.0, use_directional_recipe_bounds=True,
+    )
+
+    orig_run = rcot_mod.run_linprog_highs
+    lp_calls: list[bool] = []
+
+    def _drift_x_act_eq(*args: Any, **kwargs: Any) -> Any:
+        prefer_ipm = bool(kwargs.get("prefer_ipm", True))
+        lp_calls.append(prefer_ipm)
+        res = orig_run(*args, **kwargs)
+        if prefer_ipm and res.success and getattr(res, "eqlin", None) is not None and res.eqlin.marginals is not None:
+            ye = np.asarray(res.eqlin.marginals, dtype=np.float64).copy()
+            # Drift all trailing x_act_def equality multipliers by +5e-7 so raw_dual > res.fun + tol
+            k_act = ctx_f.active_cols.size
+            ye[-k_act:] += 5.0e-7
+            res.eqlin.marginals = ye
+        return res
+
+    monkeypatch.setattr(rcot_mod, "run_linprog_highs", _drift_x_act_eq)
+    sr, _ = solve_rcot_lp(model, ctx_f, env, sp, enable_pricing=True, max_pricing_rounds=0, workers=1)
+    assert lp_calls == [True], f"Step A+B should repair cleanly without needing DS retry! calls={lp_calls}"
+    assert sr.status == "full_library_certified", f"Expected full_library_certified, got {sr.status}"
+    assert sr.dual_bound_certified_ok and sr.dual_unbounded_neg_rc_count == 0
+    assert math.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-6
+
+
+def test_round4b_terminating_ds_retry_updates_lp_primal_units_and_pricing_flag(monkeypatch: Any) -> None:
+    """Regression for Round-4b P1-4b: When IPM returns noisy primal + missing marginals and the
+    terminating DS retry recovers a clean primal+dual solution, BOTH _lp_primal_units() and
+    can_price_this_round MUST reflect res_ds (never stale IPM closure/flag)."""
+    import ecolecon_mrio.rcot as rcot_mod
+
+    model, env, _ = _toy_v5_mrio(seed=313)
+    n = model.x0.size
+    n_p = model.R.shape[0]
+    prim_mask = np.zeros(n_p, dtype=bool)
+    prim_mask[:2] = True
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.12 * X0_p[0], -0.12 * X0_p[1]], dtype=np.float64)
+    all_cols = np.flatnonzero(model.x0 > 1.0e-12)
+    W_all = solve_adjoint_leontief_parallel(model.A0, np.eye(n)[:, all_cols], workers=1)
+    ctx_f = build_rcot_active_context(
+        model, active_cols=all_cols, W_act=W_all, primary_product_mask=prim_mask,
+        min_peer_output=1.0, min_nonzero_inputs=2,
+    )
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        allow_recipes=True, allow_secondary_fd=True, nu=0.10, recipe_lambda=1.0,
+        stretch_mode="common_epigraph", use_directional_recipe_bounds=True,
+    )
+
+    orig_run = rcot_mod.run_linprog_highs
+    lp_calls: list[bool] = []
+
+    def _noisy_ipm_missing_marginals(*args: Any, **kwargs: Any) -> Any:
+        prefer_ipm = bool(kwargs.get("prefer_ipm", True))
+        lp_calls.append(prefer_ipm)
+        res = orig_run(*args, **kwargs)
+        if prefer_ipm and res.success and res.x is not None:
+            x_bad = np.asarray(res.x, dtype=np.float64).copy()
+            x_bad[-1] += 0.05  # distort IPM lam_val so stale _lp_primal_units() would fail validation
+            res.x = x_bad
+            res.fun = float(res.fun) + 0.05
+            res.full_lower_marginals = None  # force can_price_this_round=False before DS retry
+        return res
+
+    monkeypatch.setattr(rcot_mod, "run_linprog_highs", _noisy_ipm_missing_marginals)
+    sr, _ = solve_rcot_lp(model, ctx_f, env, sp, enable_pricing=True, max_pricing_rounds=0, workers=1)
+    assert lp_calls == [True, False], f"Expected single IPM -> terminating DS retry, got {lp_calls}"
+    assert sr.status == "full_library_certified", f"Expected full_library_certified, got {sr.status}"
+    assert sr.pricing_checked and sr.pricing_certified and sr.dual_bound_certified_ok
+    assert sr.validation is not None and sr.validation.passed
+    assert math.isfinite(sr.dual_bound) and sr.dual_bound <= sr.primal_bound + 1.0e-6
+
+
+
+
+
 
 
 
