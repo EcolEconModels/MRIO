@@ -250,6 +250,7 @@ class RcotModelInputs:
     hist_valid_obs: np.ndarray | None = None    # (T, N) valid observation mask
     hist_db_norm: np.ndarray | None = None      # (T-1, P, N) cost-share-normalized annual changes
     hist_db_valid: np.ndarray | None = None     # (T-1, N) valid interval mask
+    pressure_fd_coeffs: np.ndarray | None = None  # (N_pr, P) optional linear direct final-use pressure coeffs omega
 
 
 @dataclass(frozen=True)
@@ -294,6 +295,7 @@ class RcotActiveContext:
     enforce_directional_bounds: bool = True
     library_census: dict[str, Any] = field(default_factory=dict)
     max_adjoint_residual: float = 0.0
+    pressure_fd_coeffs_digest: str = ""
     _A_xi_cache: list[np.ndarray] | None = field(default=None, repr=False)
     _A_xi_sparse: csc_matrix | None = field(default=None, repr=False)
     _D_p: csr_matrix | None = field(default=None, repr=False)
@@ -1826,6 +1828,35 @@ def compute_bounded_recipe_library_census(
     return options_by_col, census
 
 
+def _validate_pressure_fd_coeffs(model: RcotModelInputs) -> np.ndarray | None:
+    """Validate optional product-level direct final-use pressure coefficients ``omega``."""
+    if model.pressure_fd_coeffs is None:
+        return None
+    n_pr = int(model.W_pressures.shape[1])
+    p = int(model.B0.shape[0])
+    arr = np.asarray(model.pressure_fd_coeffs, dtype=np.float64)
+    if arr.shape != (n_pr, p):
+        raise ValueError(f"pressure_fd_coeffs shape {arr.shape} incompatible with (N_pr={n_pr}, P={p})")
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError("pressure_fd_coeffs contains non-finite values")
+    d_fin_colsum = np.asarray(model.D_fin.sum(axis=0), dtype=np.float64).reshape(-1)
+    unsup_prod = d_fin_colsum <= 1.0e-12
+    if bool(np.any(unsup_prod)) and float(np.max(np.abs(arr[:, unsup_prod]), initial=0.0)) > 1.0e-12:
+        raise ValueError("pressure_fd_coeffs must be zero on unsupported final-demand products (D_fin colsum == 0)")
+    return arr
+
+
+def _pressure_fd_coeffs_digest(fd_coeffs: np.ndarray | None) -> str:
+    """Return deterministic SHA-256 prefix binding a context to ``model.pressure_fd_coeffs``."""
+    if fd_coeffs is None:
+        return ""
+    arr = np.ascontiguousarray(fd_coeffs, dtype=np.float64)
+    h = hashlib.sha256()
+    h.update(np.asarray(arr.shape, dtype=np.int64).tobytes())
+    h.update(arr.tobytes())
+    return h.hexdigest()[:16]
+
+
 def build_rcot_active_context(
     model: RcotModelInputs,
     env: RcotEnvelope,
@@ -1974,6 +2005,10 @@ def build_rcot_active_context(
     M_act_s = np.asarray(W_act.T @ D_s, dtype=np.float64) if k_act > 0 else np.zeros((0, s_idx.size), dtype=np.float64)
     M_press_p = np.asarray(model.W_pressures.T @ D_p, dtype=np.float64)
     M_press_s = np.asarray(model.W_pressures.T @ D_s, dtype=np.float64)
+    fd_coeffs = _validate_pressure_fd_coeffs(model)
+    if fd_coeffs is not None:
+        M_press_p = M_press_p + fd_coeffs[:, p_idx]
+        M_press_s = M_press_s + fd_coeffs[:, s_idx]
 
     sel_x0 = float(np.sum(model.x0[sel_cols])) if k_act > 0 else 0.0
     tot_x0 = float(np.sum(np.maximum(model.x0, 0.0)))
@@ -2008,7 +2043,65 @@ def build_rcot_active_context(
         enforce_directional_bounds=bool(enforce_directional_bounds),
         library_census=census_full,
         max_adjoint_residual=float(max_adj_res),
+        pressure_fd_coeffs_digest=_pressure_fd_coeffs_digest(fd_coeffs),
         _A_xi_cache=A_xi_cols,
+        _D_p=D_p,
+        _D_s=D_s,
+    )
+
+
+def refresh_rcot_context_pressures(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+) -> RcotActiveContext:
+    """Recompute pressure projections on an existing context for an updated pressure stack or ``pressure_fd_coeffs``."""
+    n = int(model.x0.size)
+    p = int(model.B0.shape[0])
+    if ctx.primary_product_mask.size != p:
+        raise ValueError(f"Context primary_product_mask length {ctx.primary_product_mask.size} != model P={p}")
+    if ctx.W_act.shape[0] != n:
+        raise ValueError(f"Context W_act rows {ctx.W_act.shape[0]} != model N={n}")
+
+    p_idx = np.flatnonzero(ctx.primary_product_mask)
+    s_idx = np.flatnonzero(~ctx.primary_product_mask)
+    D_p = ctx._D_p if ctx._D_p is not None else model.D_fin.tocsc()[:, p_idx].tocsr()
+    D_s = ctx._D_s if ctx._D_s is not None else model.D_fin.tocsc()[:, s_idx].tocsr()
+
+    fd_coeffs = _validate_pressure_fd_coeffs(model)
+    new_peers: list[PeerRecipeOption] = []
+    for opt in ctx.flat_peers:
+        own_pr = model.pressure_intensities[:, int(opt.col_j)]
+        if ctx.comove_direct_intensities and opt.source_type == RECIPE_SOURCE_SPATIAL and int(opt.peer_col) >= 0:
+            s_val = float(opt.bound_scale)
+            pr_use = (1.0 - s_val) * own_pr + s_val * model.pressure_intensities[:, int(opt.peer_col)]
+        else:
+            pr_use = own_pr
+        new_peers.append(replace(opt, pressure_intensities=np.asarray(pr_use, dtype=np.float64).copy()))
+    m_peer = len(new_peers)
+    n_pr = int(model.W_pressures.shape[1])
+    if m_peer > 0:
+        A_xi_sp = _get_or_build_A_xi_sparse(ctx)
+        M_press_xi = np.asarray(model.W_pressures.T @ A_xi_sp, dtype=np.float64)
+        if ctx.comove_direct_intensities:
+            for o_i, opt in enumerate(new_peers):
+                if opt.source_type == RECIPE_SOURCE_SPATIAL:
+                    M_press_xi[:, o_i] += opt.pressure_intensities - model.pressure_intensities[:, opt.col_j]
+    else:
+        M_press_xi = np.zeros((n_pr, 0), dtype=np.float64)
+
+    M_press_p = np.asarray(model.W_pressures.T @ D_p, dtype=np.float64)
+    M_press_s = np.asarray(model.W_pressures.T @ D_s, dtype=np.float64)
+    if fd_coeffs is not None:
+        M_press_p = M_press_p + fd_coeffs[:, p_idx]
+        M_press_s = M_press_s + fd_coeffs[:, s_idx]
+
+    return replace(
+        ctx,
+        flat_peers=new_peers,
+        M_press_xi=M_press_xi,
+        M_press_p=M_press_p,
+        M_press_s=M_press_s,
+        pressure_fd_coeffs_digest=_pressure_fd_coeffs_digest(fd_coeffs),
         _D_p=D_p,
         _D_s=D_s,
     )
@@ -2222,6 +2315,9 @@ def reconstruct_rcot_state(
         delta_pr = pr_1 @ x1 - model.pressure_intensities @ model.x0
     else:
         delta_pr = model.pressure_intensities @ dx
+    fd_coeffs = _validate_pressure_fd_coeffs(model)
+    if fd_coeffs is not None:
+        delta_pr = delta_pr + fd_coeffs @ dF_all
 
     va0 = float(np.sum(model.y0_bal))
     va_frac = float(np.sum(y1 - model.y0_bal)) / va0 if abs(va0) > 1.0e-12 else 0.0
@@ -2967,6 +3063,22 @@ def solve_rcot_lp(
     # Build objective vector c (all problems solved as min c^T x)
     c_obj = np.zeros(n_vars, dtype=np.float64)
     n_pr = model.W_pressures.shape[1]
+    fd_coeffs = _validate_pressure_fd_coeffs(model)
+    expected_fd_digest = _pressure_fd_coeffs_digest(fd_coeffs)
+    if (
+        ctx.M_press_p.shape[0] != n_pr
+        or ctx.M_press_s.shape[0] != n_pr
+        or ctx.M_press_xi.shape[0] != n_pr
+    ):
+        raise ValueError(
+            f"RcotActiveContext pressure rows ({ctx.M_press_p.shape[0]}, {ctx.M_press_s.shape[0]}, "
+            f"{ctx.M_press_xi.shape[0]}) do not match model N_pr={n_pr}"
+        )
+    if ctx.pressure_fd_coeffs_digest != expected_fd_digest:
+        raise ValueError(
+            f"RcotActiveContext pressure_fd_coeffs_digest {ctx.pressure_fd_coeffs_digest!r} != "
+            f"model digest {expected_fd_digest!r}; rebuild or refresh M_press_p/M_press_s"
+        )
     pr_vecs: list[np.ndarray] = []
     pr_scales = np.ones(n_pr, dtype=np.float64)
     for pr_i in range(n_pr):

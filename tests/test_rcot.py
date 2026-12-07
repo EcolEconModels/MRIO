@@ -27,6 +27,7 @@ from ecolecon_mrio.rcot import (
     eligible_peer_recipes_for_column,
     is_valid_primal_optimum,
     product_aggregation_matrix,
+    refresh_rcot_context_pressures,
     replace_csc_columns_fast,
     solve_adjoint_leontief_parallel,
     solve_leontief_sparse,
@@ -680,3 +681,135 @@ def test_epigraph_small_envelope_and_frozen_dx_scaling() -> None:
     assert res.validation.checks["objective_agreement_ok"] is True
     assert res.validation.checks["frozen_dx_ok"] is True
     assert res.reconstructed is not None and res.reconstructed.frozen_dx_max_pressure_rel_err <= 1.0e-4
+
+
+def test_pressure_fd_coeffs_exact_linear_accounting_and_fail_closed_guards() -> None:
+    """Verify linear direct final-use pressure term omega^T f, refresh helper, and fail-closed checks."""
+    model, env, prim_mask = _toy_mrio(seed=97)
+    n_prod = len(model.product_names)
+    # Add row 4 = combined GHG (same production intensity as row 0, plus direct final-use omega)
+    omega = np.array([1.8, 0.0, 2.5, 0.0, 3.2, 0.0], dtype=np.float64)
+    pr_int_5 = np.vstack([model.pressure_intensities, model.pressure_intensities[0:1, :]])
+    W_pr_5 = np.column_stack([model.W_pressures, model.W_pressures[:, 0]])
+    base_pr_5 = np.concatenate([
+        model.baseline_pressure_totals,
+        np.array([float(model.baseline_pressure_totals[0] + np.dot(omega, model.F0_pos))], dtype=np.float64),
+    ])
+    fd_coeffs = np.zeros((5, n_prod), dtype=np.float64)
+    fd_coeffs[4, :] = omega
+
+    model_comb = replace(
+        model,
+        pressure_intensities=pr_int_5,
+        baseline_pressure_totals=base_pr_5,
+        W_pressures=W_pr_5,
+        pressure_names=model.pressure_names + ("ghg_combined",),
+        pressure_fd_coeffs=fd_coeffs,
+    )
+
+    for comove in (False, True):
+        ctx_old = build_rcot_active_context(
+            model, env, primary_product_mask=prim_mask,
+            recipe_sources=ALL_RECIPE_SOURCES, comove_direct_intensities=comove,
+            min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+        )
+        ctx_fresh = build_rcot_active_context(
+            model_comb, env, primary_product_mask=prim_mask,
+            recipe_sources=ALL_RECIPE_SOURCES, comove_direct_intensities=comove,
+            min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+        )
+        ctx_ref = refresh_rcot_context_pressures(model_comb, ctx_old)
+        assert ctx_ref.pressure_fd_coeffs_digest == ctx_fresh.pressure_fd_coeffs_digest != ""
+        assert np.allclose(ctx_ref.M_press_xi, ctx_fresh.M_press_xi, atol=1.0e-11)
+        assert np.allclose(ctx_ref.M_press_p, ctx_fresh.M_press_p, atol=1.0e-11)
+        assert np.allclose(ctx_ref.M_press_s, ctx_fresh.M_press_s, atol=1.0e-11)
+
+        # Stale context (4 pressure rows or wrong digest) MUST fail closed
+        with pytest.raises(ValueError, match="pressure rows"):
+            solve_rcot_lp(
+                model_comb, ctx_old, env,
+                RcotLPProblemSpec(
+                    objective="min_pressure", objective_pressure_idx=4,
+                    target_matrix=model.R[:2, :].tocsr(),
+                    target_rhs=np.zeros(2, dtype=np.float64),
+                    W_targets=solve_adjoint_leontief_parallel(model.A0, model.R[:2, :].T.toarray(), workers=1),
+                ),
+                workers=1,
+            )
+        ctx_wrong_dig = replace(ctx_fresh, pressure_fd_coeffs_digest="deadbeef00000000")
+        with pytest.raises(ValueError, match="pressure_fd_coeffs_digest"):
+            solve_rcot_lp(
+                model_comb, ctx_wrong_dig, env,
+                RcotLPProblemSpec(
+                    objective="min_pressure", objective_pressure_idx=4,
+                    target_matrix=model.R[:2, :].tocsr(),
+                    target_rhs=np.zeros(2, dtype=np.float64),
+                    W_targets=solve_adjoint_leontief_parallel(model.A0, model.R[:2, :].T.toarray(), workers=1),
+                ),
+                workers=1,
+            )
+
+        # Minimize combined pressure (row 4) while enforcing BOTH production guard (row 0 <= 0) and combined guard
+        C_tgt = model.R[:2, :].tocsr()
+        W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+        X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+        rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+        sp_comb = RcotLPProblemSpec(
+            objective="min_pressure",
+            objective_pressure_idx=4,
+            target_matrix=C_tgt,
+            target_rhs=rhs,
+            W_targets=W_tgt,
+            common_stretch_cap=2.0,
+            pressure_upper_bounds={0: 0.0, 2: 0.0, 3: 0.0, 4: 0.0},
+        )
+        res = solve_lexicographic_rcot_lp(
+            model_comb, ctx_ref, env, sp_comb, secondary_objective="min_recipe_turnover", workers=1,
+        )
+        assert res.status == "optimal" and res.validation is not None and res.validation.passed
+        assert res.reconstructed is not None
+        dp_prod = float(res.reconstructed.delta_pressures[0])
+        dp_comb = float(res.reconstructed.delta_pressures[4])
+        dp_fy = float(np.dot(omega, res.reconstructed.dF_all))
+        assert abs(dp_comb - (dp_prod + dp_fy)) <= 1.0e-9 * max(1.0, abs(dp_comb))
+        assert dp_prod <= 1.0e-5 and dp_comb <= 1.0e-5
+
+        # Exact f == 0 -> Delta E_Y == 0 -> Delta E_comb == Delta E_prod identically
+        sp_fixed_zero = RcotLPProblemSpec(
+            objective="min_pressure",
+            objective_pressure_idx=4,
+            target_matrix=C_tgt,
+            target_rhs=np.zeros(2, dtype=np.float64),
+            W_targets=W_tgt,
+            fixed_fd_all=np.zeros(n_prod, dtype=np.float64),
+        )
+        res0 = solve_rcot_lp(model_comb, ctx_ref, env, sp_fixed_zero, workers=1)
+        assert res0.status == "optimal" and res0.validation is not None and res0.validation.passed
+        assert res0.reconstructed is not None
+        assert float(np.max(np.abs(res0.reconstructed.dF_all))) == 0.0
+        assert abs(float(res0.reconstructed.delta_pressures[4]) - float(res0.reconstructed.delta_pressures[0])) <= 1.0e-11
+
+    # Fail-closed on nonzero omega for an unsupported product (D_fin column == 0)
+    D_zero_col = model_comb.D_fin.tolil()
+    D_zero_col[:, 4] = 0.0
+    model_bad_unsup = replace(model_comb, D_fin=D_zero_col.tocsr())
+    with pytest.raises(ValueError, match="unsupported final-demand products"):
+        build_rcot_active_context(
+            model_bad_unsup, env, primary_product_mask=prim_mask,
+            recipe_sources=ALL_RECIPE_SOURCES, min_peer_output=1.0, min_peer_global_share=0.0,
+            min_nonzero_inputs=2, workers=1,
+        )
+
+    # Fail-closed on wrong shape or non-finite omega
+    with pytest.raises(ValueError, match="incompatible with"):
+        build_rcot_active_context(
+            replace(model_comb, pressure_fd_coeffs=np.zeros((4, n_prod))),
+            env, primary_product_mask=prim_mask, workers=1,
+        )
+    bad_nan = fd_coeffs.copy()
+    bad_nan[4, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        build_rcot_active_context(
+            replace(model_comb, pressure_fd_coeffs=bad_nan),
+            env, primary_product_mask=prim_mask, workers=1,
+        )
