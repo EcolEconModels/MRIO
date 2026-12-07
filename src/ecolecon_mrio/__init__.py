@@ -468,7 +468,9 @@ from .rcot import (
     solve_rcot_lp,
     validate_rcot_solution,
     verify_adjoint_matrix_residuals,
+    verify_linear_fd_inequalities,
     verify_regional_consumption_floors,
+    verify_source_specific_recipe_options,
 )
 
 __all__.extend([
@@ -514,6 +516,8 @@ __all__.extend([
     "solve_rcot_lp",
     "validate_rcot_solution",
     "verify_adjoint_matrix_residuals",
+    "verify_linear_fd_inequalities",
     "verify_regional_consumption_floors",
+    "verify_source_specific_recipe_options",
 ])
 # /ecolecon-rcot-api

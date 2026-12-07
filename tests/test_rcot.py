@@ -1,7 +1,6 @@
 """Focused scientific-invariant tests for ``ecolecon_mrio.rcot`` and multi-pressure SDA."""
 from __future__ import annotations
 
-import math
 from dataclasses import replace
 
 import numpy as np
@@ -29,13 +28,14 @@ from ecolecon_mrio.rcot import (
     is_valid_primal_optimum,
     product_aggregation_matrix,
     replace_csc_columns_fast,
-    run_linprog_highs,
     solve_adjoint_leontief_parallel,
     solve_leontief_sparse,
     solve_lexicographic_rcot_lp,
     solve_rcot_lp,
     verify_adjoint_matrix_residuals,
+    verify_linear_fd_inequalities,
     verify_regional_consumption_floors,
+    verify_source_specific_recipe_options,
 )
 
 
@@ -514,3 +514,169 @@ def test_raw_bound_rejection_deadline_and_thread_safety() -> None:
         assert r_bad.validation is not None and not r_bad.validation.checks["raw_lp_bounds_ok"]
     finally:
         rcot_mod.run_linprog_highs = orig_run
+
+
+def test_linear_fd_inequalities_full_vector_and_lexicographic() -> None:
+    """Generic H f >= h spans primary+secondary products and survives lexicographic stages."""
+    model, env, prim_mask = _toy_mrio(seed=73)
+    ctx = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES, min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+
+    # Basket combining primary products (P0, P1) and secondary product (P2) plus a zero-baseline row
+    H = csr_matrix(np.array([
+        [0.4, 0.6, 0.0, 0.0, 0.0, 0.0],  # primary-only regional basket: 0.4 f0 + 0.6 f1 >= 0
+        [0.3, 0.5, 0.2, 0.0, 0.0, 0.0],  # mixed primary+secondary basket >= 0
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],  # zero-baseline region row (vacuously satisfied at rhs=0)
+    ], dtype=np.float64))
+    h = np.zeros(3, dtype=np.float64)
+
+    sp_unc = RcotLPProblemSpec(
+        objective="min_pressure", objective_pressure_idx=0,
+        target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+        common_stretch_cap=2.0,
+    )
+    sp_con = replace(sp_unc, fd_ineq_matrix=H, fd_ineq_rhs=h)
+
+    r_unc = solve_rcot_lp(model, ctx, env, sp_unc, workers=1)
+    r_con = solve_lexicographic_rcot_lp(
+        model, ctx, env, sp_con, secondary_objective="min_common_stretch", workers=1,
+    )
+    assert r_unc.status == "optimal" and r_con.status == "optimal"
+    assert r_con.reconstructed is not None and r_con.validation is not None and r_con.validation.passed
+    assert r_con.validation.checks["fd_ineq_ok"] is True
+    # Feasible-set nesting: constrained min_pressure >= unconstrained min_pressure
+    assert r_con.primary_objective_value >= r_unc.objective_value - 1.0e-3
+    rep = verify_linear_fd_inequalities(H, h, r_con.reconstructed.dF_all, row_labels=("R0", "R1", "R2_zero"))
+    assert rep["passed"] is True and rep["zero_row_count"] == 1 and rep["active_row_count"] == 2
+
+    # Infeasible positive RHS on a zero row is rejected
+    r_bad = solve_rcot_lp(model, ctx, env, replace(sp_con, fd_ineq_rhs=np.array([0.0, 0.0, 5.0])), workers=1)
+    assert r_bad.status == "infeasible"
+
+    # Independent verifier catches a violated basket cleanly
+    f_viol = np.array([1.0, -10.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    rep_v = verify_linear_fd_inequalities(H, h, f_viol)
+    assert rep_v["passed"] is False and rep_v["violated_rows_count"] == 2
+
+
+def test_fixed_fd_all_constrains_primary_and_secondary_exact_zero() -> None:
+    """fixed_fd_all=0 must force ALL primary and secondary final-demand changes to exact zero."""
+    model, env, prim_mask = _toy_mrio(seed=79)
+    ctx = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES, min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    C_tgt = model.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model.A0, C_tgt.T.toarray(), workers=1)
+    zeros_f = np.zeros(len(model.product_names), dtype=np.float64)
+
+    # Zero target with fixed_fd_all=0 is trivially feasible with zero turnover and exact zero dF
+    sp_zero = RcotLPProblemSpec(
+        objective="min_recipe_turnover",
+        target_matrix=C_tgt, target_rhs=np.zeros(2, dtype=np.float64), W_targets=W_tgt,
+        fixed_fd_all=zeros_f,
+    )
+    r0 = solve_rcot_lp(model, ctx, env, sp_zero, workers=1)
+    assert r0.status == "optimal" and r0.reconstructed is not None
+    assert float(np.max(np.abs(r0.reconstructed.dF_all))) == 0.0
+    assert r0.reconstructed.lambda_rec_realized <= 1.0e-12
+
+    # Unachievably huge target with fixed_fd_all=0 must be infeasible (cannot leak into primary FD!)
+    X0_p = np.asarray(model.R.dot(model.x0)).reshape(-1)
+    sp_huge = RcotLPProblemSpec(
+        objective="min_recipe_turnover",
+        target_matrix=C_tgt, target_rhs=np.array([0.8 * X0_p[0], -0.8 * X0_p[1]]), W_targets=W_tgt,
+        fixed_fd_all=zeros_f,
+    )
+    r_inf = solve_rcot_lp(model, ctx, env, sp_huge, workers=1)
+    assert r_inf.status == "infeasible"
+
+    # Mutually exclusive with fixed_secondary_fd and incompatible with min_common_stretch
+    with pytest.raises(ValueError, match="Cannot specify both fixed_fd_all and fixed_secondary_fd"):
+        solve_rcot_lp(
+            model, ctx, env,
+            replace(sp_zero, fixed_secondary_fd=np.zeros(int(np.sum(~prim_mask)))),
+            workers=1,
+        )
+    with pytest.raises(ValueError, match="min_common_stretch"):
+        solve_rcot_lp(model, ctx, env, replace(sp_zero, objective="min_common_stretch"), workers=1)
+
+
+def test_source_specific_recipe_eligibility_under_option_a() -> None:
+    """Under Option A (L1-only), continuations still obey signed historical bounds while peers obey L1."""
+    model, env, prim_mask = _toy_mrio(seed=83)
+    ctx_opt_a = build_rcot_active_context(
+        model, env, primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES, enforce_directional_bounds=False,
+        min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    rep = verify_source_specific_recipe_options(model, ctx_opt_a, env)
+    assert rep["passed"] is True
+    assert rep["continuation_directional_passed"] is True
+    assert rep["checked_by_source"][RECIPE_SOURCE_HIST_CONT] > 0
+
+    # Corrupting a continuation option's db_col beyond h_plus must fail source-specific audit!
+    cont_idx = next(i for i, o in enumerate(ctx_opt_a.flat_peers) if o.source_type == RECIPE_SOURCE_HIST_CONT)
+    orig_opt = ctx_opt_a.flat_peers[cont_idx]
+    bad_db = orig_opt.db_col.copy()
+    bad_db[0] += float(env.recipe_dir_plus[0, orig_opt.col_j]) + 0.05
+    bad_opt = replace(orig_opt, db_col=bad_db, b_col=model.B0[:, orig_opt.col_j] + bad_db)
+    bad_peers = list(ctx_opt_a.flat_peers)
+    bad_peers[cont_idx] = bad_opt
+    ctx_bad = replace(ctx_opt_a, flat_peers=bad_peers)
+    rep_bad = verify_source_specific_recipe_options(model, ctx_bad, env, option_indices=[cont_idx])
+    assert rep_bad["passed"] is False and rep_bad["continuation_directional_passed"] is False
+
+
+def test_epigraph_small_envelope_and_frozen_dx_scaling() -> None:
+    """Tiny product envelope and extreme-intensity frozen_dx cell must pass strict default tolerances."""
+    model, env, prim_mask = _toy_mrio(seed=91)
+    # Give product 3 a very small historical envelope (1e-4 of flow scale) to test epigraph scaling
+    F_plus_small = env.F_plus.copy()
+    F_minus_small = env.F_minus.copy()
+    F_plus_small[3] = 0.05
+    F_minus_small[3] = 0.05
+    env_s = replace(env, F_plus=F_plus_small, F_minus=F_minus_small)
+
+    # Mark cell 2 as frozen_dx with huge artificial intensity amplification (1e4x normal)
+    fr_mask = np.zeros(model.x0.size, dtype=bool)
+    fr_mask[2] = True
+    pr_int = model.pressure_intensities.copy()
+    pr_int[0, 2] = 1.0e5
+    base_pr = pr_int @ model.x0
+    W_pr = solve_adjoint_leontief_parallel(model.A0, pr_int.T, workers=1, tol=1.0e-12)
+    E_fr = np.zeros((model.x0.size, 1), dtype=np.float64)
+    E_fr[2, 0] = 1.0
+    W_fr = solve_adjoint_leontief_parallel(model.A0, E_fr, workers=1, tol=1.0e-12)
+    model_s = replace(
+        model,
+        pressure_intensities=pr_int,
+        baseline_pressure_totals=base_pr,
+        W_pressures=W_pr,
+        frozen_delta_x_mask=fr_mask,
+        W_frozen_dx=W_fr,
+    )
+    ctx_s = build_rcot_active_context(
+        model_s, env_s, primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES, enforce_directional_bounds=False,
+        min_peer_output=1.0, min_peer_global_share=0.0, min_nonzero_inputs=2, workers=1,
+    )
+    C_tgt = model_s.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_s.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model_s.R.dot(model_s.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    sp = RcotLPProblemSpec(
+        objective="min_common_stretch", target_matrix=C_tgt, target_rhs=rhs, W_targets=W_tgt,
+    )
+    res = solve_lexicographic_rcot_lp(model_s, ctx_s, env_s, sp, secondary_objective="min_recipe_turnover", workers=1)
+    assert res.status == "optimal"
+    assert res.validation is not None and res.validation.passed
+    assert res.validation.checks["objective_agreement_ok"] is True
+    assert res.validation.checks["frozen_dx_ok"] is True
+    assert res.reconstructed is not None and res.reconstructed.frozen_dx_max_pressure_rel_err <= 1.0e-4

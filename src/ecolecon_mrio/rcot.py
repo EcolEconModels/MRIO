@@ -330,6 +330,9 @@ class RcotLPProblemSpec:
     va_noncontracting: bool = False
     va_floor_frac: float | None = None
     fixed_secondary_fd: np.ndarray | None = None
+    fixed_fd_all: np.ndarray | None = None
+    fd_ineq_matrix: csr_matrix | np.ndarray | None = None
+    fd_ineq_rhs: np.ndarray | None = None
     allow_inactive_activation: bool = False
     verify_directional_recipe_bounds: bool = True
 
@@ -427,6 +430,8 @@ class RcotSolveResult:
     primary_objective_value: float = math.nan
     secondary_objective_value: float = math.nan
     primary_lock_tol: float = math.nan
+    requested_time_limit: float = math.nan
+    solver_method_used: str = ""
 
 
 # ============================================================================
@@ -977,6 +982,177 @@ def verify_regional_consumption_floors(
         "vacuous_protected_products": vacuous_prods,
         "violated_pairs_count": len(violated_pairs),
         "violated_pairs_sample": violated_pairs[:10],
+    }
+
+
+def verify_linear_fd_inequalities(
+    fd_ineq_matrix: csr_matrix | np.ndarray,
+    fd_ineq_rhs: np.ndarray | None,
+    dF_all: np.ndarray,
+    *,
+    abs_tol: float = 1.0e-4,
+    rel_tol: float = 1.0e-5,
+    row_labels: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Independently verify generic linear final-demand inequalities ``H f >= h``."""
+    H = csr_matrix(fd_ineq_matrix, dtype=np.float64)
+    f = np.asarray(dF_all, dtype=np.float64).reshape(-1)
+    H_shape = cast(tuple[int, int], H.shape)
+    if H.ndim != 2 or H_shape[1] != f.size:
+        raise ValueError(f"verify_linear_fd_inequalities shape mismatch: H={H_shape}, f={f.shape}")
+    m = int(H_shape[0])
+    h = np.zeros(m, dtype=np.float64) if fd_ineq_rhs is None else np.asarray(fd_ineq_rhs, dtype=np.float64).reshape(-1)
+    if h.size != m:
+        raise ValueError(f"verify_linear_fd_inequalities rhs length {h.size} != {m}")
+    if m == 0:
+        return {
+            "passed": True,
+            "row_count": 0,
+            "active_row_count": 0,
+            "zero_row_count": 0,
+            "min_slack": 0.0,
+            "worst_violation": 0.0,
+            "violated_rows_count": 0,
+            "violated_rows_sample": [],
+        }
+
+    vals = np.asarray(H.dot(f), dtype=np.float64).reshape(-1)
+    H_abs = abs(H)
+    row_l1 = np.asarray(H_abs.sum(axis=1), dtype=np.float64).reshape(-1)
+    row_abs_dot = np.asarray(H_abs.dot(np.abs(f)), dtype=np.float64).reshape(-1)
+    row_tols = float(abs_tol) * np.maximum(1.0, row_l1) + float(rel_tol) * np.maximum(1.0, np.maximum(np.abs(h), row_abs_dot))
+    slacks = vals - h
+    zero_rows = row_l1 <= 1.0e-15
+    violated_idx = np.flatnonzero((~np.isfinite(slacks)) | (slacks < -row_tols))
+
+    worst_viol = 0.0
+    sample: list[dict[str, Any]] = []
+    for r_i in violated_idx.tolist():
+        sl = float(slacks[r_i])
+        viol = float(-sl) if math.isfinite(sl) else math.inf
+        worst_viol = max(worst_viol, viol)
+        if len(sample) < 10:
+            lbl = str(row_labels[r_i]) if (row_labels is not None and r_i < len(row_labels)) else f"row_{r_i}"
+            sample.append({
+                "row_idx": int(r_i),
+                "label": lbl,
+                "lhs": float(vals[r_i]),
+                "rhs": float(h[r_i]),
+                "slack": sl,
+                "tol": float(row_tols[r_i]),
+            })
+
+    active_slacks = slacks[~zero_rows]
+    min_slack = float(np.min(active_slacks)) if active_slacks.size > 0 else float(np.min(slacks))
+    return {
+        "passed": len(violated_idx) == 0,
+        "row_count": m,
+        "active_row_count": int(np.sum(~zero_rows)),
+        "zero_row_count": int(np.sum(zero_rows)),
+        "min_slack": min_slack,
+        "worst_violation": float(worst_viol),
+        "violated_rows_count": int(violated_idx.size),
+        "violated_rows_sample": sample,
+    }
+
+
+def verify_source_specific_recipe_options(
+    model: RcotModelInputs,
+    ctx: RcotActiveContext,
+    env: RcotEnvelope,
+    *,
+    option_indices: Sequence[int] | None = None,
+    tols: RcotValidationTolerances = DEFAULT_RCOT_TOLERANCES,
+) -> dict[str, Any]:
+    """Independently verify source-specific recipe bounds across library or active options.
+
+    Every option must obey nonnegativity, local L1 speed ``||d_{j,o}||_1 <= h_j``, and
+    (under ``cost_share_conserving``) recipient intermediate expenditure-share conservation.
+    ``historical_continuation`` options additionally MUST satisfy their stricter signed
+    historical directional bounds ``-h_{p,j}^- <= d_{p,j,o} <= h_{p,j}^+`` even when
+    realized snapshots and spatial peers are admitted under L1-only Option A.
+    """
+    indices = range(len(ctx.flat_peers)) if option_indices is None else [int(i) for i in option_indices]
+    checked_by_src: dict[str, int] = {s: 0 for s in ALL_RECIPE_SOURCES}
+    cont_dir_violations: list[dict[str, Any]] = []
+    l1_violations: list[dict[str, Any]] = []
+    nonneg_violations: list[dict[str, Any]] = []
+    cs_violations: list[dict[str, Any]] = []
+    peer_or_snap_dir_exceedances = 0
+
+    max_cont_dir_viol = 0.0
+    max_l1_viol = 0.0
+    max_cs_drift = 0.0
+    max_neg_entry = 0.0
+
+    has_dir_env = env.recipe_dir_plus is not None and env.recipe_dir_minus is not None
+    coeff_tol = float(tols.dir_recipe_coeff_tol)
+    cs_tol = float(tols.cost_share_tol)
+
+    for oi in indices:
+        opt = ctx.flat_peers[oi]
+        cj = int(opt.col_j)
+        src = str(opt.source_type)
+        checked_by_src[src] = checked_by_src.get(src, 0) + 1
+        b0_j = model.B0[:, cj]
+        b_col = opt.b_col
+        db_col = opt.db_col
+
+        neg_v = max(0.0, float(-np.min(b_col, initial=0.0)))
+        max_neg_entry = max(max_neg_entry, neg_v)
+        if neg_v > 1.0e-9 and len(nonneg_violations) < 10:
+            nonneg_violations.append({"option_idx": oi, "col_j": cj, "source_type": src, "min_entry": -neg_v})
+
+        if ctx.peer_mode == "cost_share_conserving":
+            cs_d = abs(float(b_col.sum()) - float(b0_j.sum()))
+            max_cs_drift = max(max_cs_drift, cs_d)
+            if cs_d > cs_tol and len(cs_violations) < 10:
+                cs_violations.append({"option_idx": oi, "col_j": cj, "source_type": src, "cost_share_drift": cs_d})
+
+        l1_v = float(np.sum(np.abs(db_col))) - float(env.delta_hist[cj])
+        max_l1_viol = max(max_l1_viol, l1_v)
+        if l1_v > coeff_tol and len(l1_violations) < 10:
+            l1_violations.append({"option_idx": oi, "col_j": cj, "source_type": src, "l1_excess": l1_v})
+
+        if has_dir_env and env.recipe_dir_plus is not None and env.recipe_dir_minus is not None:
+            hp = env.recipe_dir_plus[:, cj]
+            hm = env.recipe_dir_minus[:, cj]
+            dir_v = max(
+                0.0,
+                float(np.max(db_col - hp, initial=0.0)),
+                float(np.max(-db_col - hm, initial=0.0)),
+            )
+            if src == RECIPE_SOURCE_HIST_CONT:
+                max_cont_dir_viol = max(max_cont_dir_viol, dir_v)
+                if dir_v > coeff_tol and len(cont_dir_violations) < 10:
+                    cont_dir_violations.append({
+                        "option_idx": oi,
+                        "col_j": cj,
+                        "option_id": opt.option_id,
+                        "dir_violation": dir_v,
+                    })
+            elif dir_v > coeff_tol:
+                peer_or_snap_dir_exceedances += 1
+
+    passed = (
+        len(cont_dir_violations) == 0
+        and len(l1_violations) == 0
+        and len(nonneg_violations) == 0
+        and len(cs_violations) == 0
+    )
+    return {
+        "passed": passed,
+        "checked_by_source": checked_by_src,
+        "continuation_directional_passed": len(cont_dir_violations) == 0,
+        "max_continuation_dir_violation": float(max_cont_dir_viol),
+        "continuation_dir_violations_sample": cont_dir_violations,
+        "max_local_l1_violation": float(max(0.0, max_l1_viol)),
+        "l1_violations_sample": l1_violations,
+        "max_cost_share_drift": float(max_cs_drift),
+        "cost_share_violations_sample": cs_violations,
+        "max_neg_entry": float(max_neg_entry),
+        "nonneg_violations_sample": nonneg_violations,
+        "peer_or_snapshot_dir_exceedances_allowed_under_option_a": int(peer_or_snap_dir_exceedances),
     }
 
 
@@ -2313,35 +2489,45 @@ def validate_rcot_solution(
     else:
         d_lim = recon.common_stretch_realized if spec.objective == "min_common_stretch" else spec.common_stretch_cap
         c_ok = True
-        if spec.fixed_secondary_fd is not None:
+        if spec.fixed_fd_all is not None:
+            fixed_all = np.asarray(spec.fixed_fd_all, dtype=np.float64).reshape(-1)
+            if fixed_all.size != recon.dF_all.size:
+                c_ok = False
+            elif bool(np.all(fixed_all == 0.0)):
+                c_ok = bool(float(np.max(np.abs(recon.dF_all), initial=0.0)) <= 1.0e-9)
+            else:
+                a_tol = tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, np.abs(fixed_all))
+                c_ok = bool(np.all(np.abs(recon.dF_all - fixed_all) <= a_tol))
+        elif spec.fixed_secondary_fd is not None:
             fixed_s = np.asarray(spec.fixed_secondary_fd, dtype=np.float64).reshape(-1)
             s_tol = tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, np.abs(fixed_s))
             c_ok = bool(fixed_s.size == dF_secondary.size and np.all(np.abs(dF_secondary - fixed_s) <= s_tol))
         elif not spec.allow_secondary_fd:
             c_ok = bool(float(np.max(np.abs(dF_secondary), initial=0.0)) <= tols.envelope_abs)
-        zero_p = env.F_plus <= 0.0
-        zero_m = env.F_minus <= 0.0
-        if np.any(zero_p):
-            c_ok = c_ok and bool(float(np.max(recon.dF_all[zero_p], initial=0.0)) <= tols.envelope_abs)
-        if np.any(zero_m):
-            c_ok = c_ok and bool(float(np.max(-recon.dF_all[zero_m], initial=0.0)) <= tols.envelope_abs)
-        c_ok = c_ok and bool(np.all(-recon.dF_all <= model.F0_pos + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, model.F0_pos)))
-        if d_lim is not None:
-            up_all = d_lim * env.F_plus
-            lo_all = np.minimum(model.F0_pos, d_lim * env.F_minus)
-            c_ok = c_ok and bool(
-                np.all(recon.dF_all <= up_all + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, up_all))
-                and np.all(-recon.dF_all <= lo_all + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, lo_all))
-                and float(np.sum(np.abs(dF_primary))) <= d_lim * env.H_F_primary + tols.envelope_abs + tols.envelope_rel * max(1.0, d_lim * env.H_F_primary)
-                and (
-                    spec.fixed_secondary_fd is not None
-                    or float(np.sum(np.abs(dF_secondary))) <= d_lim * env.H_F_secondary + tols.envelope_abs + tols.envelope_rel * max(1.0, d_lim * env.H_F_secondary)
-                )
-            )
-            if env.H_F_all is not None:
+        if spec.fixed_fd_all is None:
+            zero_p = env.F_plus <= 0.0
+            zero_m = env.F_minus <= 0.0
+            if np.any(zero_p):
+                c_ok = c_ok and bool(float(np.max(recon.dF_all[zero_p], initial=0.0)) <= tols.envelope_abs)
+            if np.any(zero_m):
+                c_ok = c_ok and bool(float(np.max(-recon.dF_all[zero_m], initial=0.0)) <= tols.envelope_abs)
+            c_ok = c_ok and bool(np.all(-recon.dF_all <= model.F0_pos + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, model.F0_pos)))
+            if d_lim is not None:
+                up_all = d_lim * env.F_plus
+                lo_all = np.minimum(model.F0_pos, d_lim * env.F_minus)
                 c_ok = c_ok and bool(
-                    float(np.sum(np.abs(recon.dF_all))) <= d_lim * env.H_F_all + tols.envelope_abs + tols.envelope_rel * max(1.0, d_lim * env.H_F_all)
+                    np.all(recon.dF_all <= up_all + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, up_all))
+                    and np.all(-recon.dF_all <= lo_all + tols.envelope_abs + tols.envelope_rel * np.maximum(1.0, lo_all))
+                    and float(np.sum(np.abs(dF_primary))) <= d_lim * env.H_F_primary + tols.envelope_abs + tols.envelope_rel * max(1.0, d_lim * env.H_F_primary)
+                    and (
+                        spec.fixed_secondary_fd is not None
+                        or float(np.sum(np.abs(dF_secondary))) <= d_lim * env.H_F_secondary + tols.envelope_abs + tols.envelope_rel * max(1.0, d_lim * env.H_F_secondary)
+                    )
                 )
+                if env.H_F_all is not None:
+                    c_ok = c_ok and bool(
+                        float(np.sum(np.abs(recon.dF_all))) <= d_lim * env.H_F_all + tols.envelope_abs + tols.envelope_rel * max(1.0, d_lim * env.H_F_all)
+                    )
         checks["demand_envelope_ok"] = c_ok
 
     fl_ok = finite_ok
@@ -2354,6 +2540,19 @@ def validate_rcot_solution(
         if em.any():
             fl_ok = fl_ok and bool(float(np.max(recon.dF_all[em], initial=0.0)) <= tols.envelope_abs)
     checks["floors_and_caps_ok"] = fl_ok
+
+    if spec.fd_ineq_matrix is not None:
+        if not finite_ok:
+            checks["fd_ineq_ok"] = False
+        else:
+            fd_rep = verify_linear_fd_inequalities(
+                spec.fd_ineq_matrix,
+                spec.fd_ineq_rhs,
+                recon.dF_all,
+                abs_tol=tols.envelope_abs,
+                rel_tol=tols.envelope_rel,
+            )
+            checks["fd_ineq_ok"] = bool(fd_rep["passed"])
 
     # Recipe mixture, local L1, global H_rec, and (when enabled) convex-mixture directional check
     if not finite_ok:
@@ -2384,6 +2583,14 @@ def validate_rcot_solution(
                 )
                 checks["dir_recipe_bounds_ok"] = dir_ok
                 rec_ok = rec_ok and dir_ok
+            else:
+                # Under L1-only Option A, still verify source-specific construction bounds
+                # (signed historical bounds on active continuation recipes + L1/nonneg/cost-share on all active options).
+                active_oi = np.flatnonzero(xi_opt > 1.0e-12).tolist()
+                if active_oi:
+                    src_rep = verify_source_specific_recipe_options(model, ctx, env, option_indices=active_oi, tols=tols)
+                    checks["source_specific_recipe_bounds_ok"] = bool(src_rep["passed"])
+                    rec_ok = rec_ok and bool(src_rep["passed"])
             local_rec_tol = tols.balance_abs + tols.balance_rel * max(1.0, float(np.max(np.abs(x_act), initial=1.0)))
             local_id_ok = bool(recon.max_local_recipe_id_err <= max(local_rec_tol, 1.0e-3) and recon.max_b1_clip_amount <= 1.0e-6)
             checks["local_recipe_identity_ok"] = local_id_ok
@@ -2545,6 +2752,7 @@ def run_linprog_highs(
         attempts = [("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_nopre)]
 
     res: Any = None
+    used_method = ""
     for idx_a, (method_name, opts_base) in enumerate(attempts):
         rem = eff_deadline - perf_counter()
         if rem < 2.0:
@@ -2554,6 +2762,7 @@ def run_linprog_highs(
         attempt_cap = min(rem, max(95.0, 0.50 * rem)) if (idx_a == 0 and len(attempts) > 1 and rem > 120.0) else rem
         opts = dict(opts_base)
         opts["time_limit"] = float(attempt_cap)
+        used_method = f"{method_name}(pre={opts['presolve']},tol={opts['primal_feasibility_tolerance']:.0e})"
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"Unrecognized options detected:.*small_matrix_value.*")
             res = linprog(
@@ -2563,6 +2772,8 @@ def run_linprog_highs(
         if res.success or int(res.status) in (2, 3):
             break
 
+    if res is not None:
+        res.solver_method_used = used_method
     if res is not None and res.success and res.x is not None:
         full_x = np.zeros(n_full, dtype=np.float64)
         full_x[keep_idx] = np.asarray(res.x, dtype=np.float64)
@@ -2685,28 +2896,48 @@ def solve_rcot_lp(
     exp_cap_mask = np.asarray(spec.expansion_cap_mask, dtype=bool).reshape(-1) if spec.expansion_cap_mask is not None else np.zeros(p, dtype=bool)
     cap_D = None if has_lam_var else spec.common_stretch_cap
 
+    fixed_all = np.asarray(spec.fixed_fd_all, dtype=np.float64).reshape(-1) if spec.fixed_fd_all is not None else None
+    fixed_s = np.asarray(spec.fixed_secondary_fd, dtype=np.float64).reshape(-1) if spec.fixed_secondary_fd is not None else None
+    if fixed_all is not None and fixed_s is not None:
+        raise ValueError("Cannot specify both fixed_fd_all and fixed_secondary_fd")
+    if fixed_all is not None:
+        if fixed_all.size != p or not bool(np.all(np.isfinite(fixed_all))):
+            raise ValueError(f"fixed_fd_all must be a finite vector of length {p}")
+        if has_lam_var:
+            raise ValueError("Cannot use objective='min_common_stretch' when fixed_fd_all fixes the full demand vector")
+
     bounds: list[tuple[float | None, float | None]] = [(0.0, None)] * m_eff
     # Primary positive & negative final-demand variables
     for k_p, pid in enumerate(p_idx.tolist()):
-        can_p = (not unsup_prod[pid]) and (not exp_cap_mask[pid]) and (float(env.F_plus[pid]) > 0.0)
-        if spec.primary_fd_sign_mask is not None and float(spec.primary_fd_sign_mask[k_p]) < 0.0:
-            can_p = False
-        hi_p = 0.0 if not can_p else (None if cap_D is None else (float(cap_D) * float(env.F_plus[pid]) / S))
-        bounds.append((0.0, hi_p))
-    for k_p, pid in enumerate(p_idx.tolist()):
-        can_n = (not unsup_prod[pid]) and (not prot_mask[pid]) and (float(env.F_minus[pid]) > 0.0) and (float(model.F0_pos[pid]) > 0.0)
-        if spec.primary_fd_sign_mask is not None and float(spec.primary_fd_sign_mask[k_p]) > 0.0:
-            can_n = False
-        if not can_n:
-            hi_n: float | None = 0.0
+        if fixed_all is not None:
+            v_pos = max(0.0, float(fixed_all[pid])) / S
+            bounds.append((v_pos, v_pos))
         else:
-            f0_lim = float(model.F0_pos[pid]) / S
-            hi_n = f0_lim if cap_D is None else min(f0_lim, float(cap_D) * float(env.F_minus[pid]) / S)
-        bounds.append((0.0, hi_n))
+            can_p = (not unsup_prod[pid]) and (not exp_cap_mask[pid]) and (float(env.F_plus[pid]) > 0.0)
+            if spec.primary_fd_sign_mask is not None and float(spec.primary_fd_sign_mask[k_p]) < 0.0:
+                can_p = False
+            hi_p = 0.0 if not can_p else (None if cap_D is None else (float(cap_D) * float(env.F_plus[pid]) / S))
+            bounds.append((0.0, hi_p))
+    for k_p, pid in enumerate(p_idx.tolist()):
+        if fixed_all is not None:
+            v_neg = max(0.0, -float(fixed_all[pid])) / S
+            bounds.append((v_neg, v_neg))
+        else:
+            can_n = (not unsup_prod[pid]) and (not prot_mask[pid]) and (float(env.F_minus[pid]) > 0.0) and (float(model.F0_pos[pid]) > 0.0)
+            if spec.primary_fd_sign_mask is not None and float(spec.primary_fd_sign_mask[k_p]) > 0.0:
+                can_n = False
+            if not can_n:
+                hi_n: float | None = 0.0
+            else:
+                f0_lim = float(model.F0_pos[pid]) / S
+                hi_n = f0_lim if cap_D is None else min(f0_lim, float(cap_D) * float(env.F_minus[pid]) / S)
+            bounds.append((0.0, hi_n))
     # Secondary positive & negative final-demand variables
-    fixed_s = np.asarray(spec.fixed_secondary_fd, dtype=np.float64).reshape(-1) if spec.fixed_secondary_fd is not None else None
     for k_s, pid in enumerate(s_idx.tolist()):
-        if fixed_s is not None:
+        if fixed_all is not None:
+            v_pos = max(0.0, float(fixed_all[pid])) / S
+            bounds.append((v_pos, v_pos))
+        elif fixed_s is not None:
             v_pos = max(0.0, float(fixed_s[k_s])) / S
             bounds.append((v_pos, v_pos))
         else:
@@ -2714,7 +2945,10 @@ def solve_rcot_lp(
             hi_p = 0.0 if not can_p else (None if cap_D is None else (float(cap_D) * float(env.F_plus[pid]) / S))
             bounds.append((0.0, hi_p))
     for k_s, pid in enumerate(s_idx.tolist()):
-        if fixed_s is not None:
+        if fixed_all is not None:
+            v_neg = max(0.0, -float(fixed_all[pid])) / S
+            bounds.append((v_neg, v_neg))
+        elif fixed_s is not None:
             v_neg = max(0.0, -float(fixed_s[k_s])) / S
             bounds.append((v_neg, v_neg))
         else:
@@ -2791,7 +3025,19 @@ def solve_rcot_lp(
         base_eq_blocks.append(blk_t)
         base_eq_rhs.append(rhs_t)
     if frdx_idx.size > 0 and M_frdx_p is not None and M_frdx_s is not None:
-        blk_f, rhs_f = _scale_rows(_row_block(M_frdx_xi, M_frdx_p, M_frdx_s), np.zeros(frdx_idx.size, dtype=np.float64))
+        raw_fr_blk = _row_block(M_frdx_xi, M_frdx_p, M_frdx_s)
+        blk_f, rhs_f = _scale_rows(raw_fr_blk, np.zeros(frdx_idx.size, dtype=np.float64))
+        # Scale up high-pressure-intensity frozen-dx equality rows (RHS = 0) so LP primal
+        # feasibility tolerance keeps induced relative pressure error far below tolerance.
+        r_inf_f = np.asarray(abs(raw_fr_blk).max(axis=1).toarray(), dtype=np.float64).reshape(-1)
+        r_inf_f = np.where(r_inf_f > 1.0e-12, r_inf_f, 1.0)
+        pr_den = np.maximum(1.0, np.abs(np.asarray(model.baseline_pressure_totals, dtype=np.float64).reshape(-1)))[:, None]
+        amp_f = np.max(np.abs(model.pressure_intensities[:, frdx_idx]) / pr_den, axis=0) * S
+        boost_f = np.clip((r_inf_f * amp_f) / 1.0, 1.0, 1.0e3)
+        blk_f = cast(
+            csr_matrix,
+            csr_matrix((boost_f, (np.arange(boost_f.size), np.arange(boost_f.size))), shape=(boost_f.size, boost_f.size)) @ blk_f,
+        )
         base_eq_blocks.append(blk_f)
         base_eq_rhs.append(rhs_f)
     if spec.pressure_equalities:
@@ -2848,7 +3094,9 @@ def solve_rcot_lp(
                     continue
                 lim_s = float(env_lim[pid]) / S
                 if lim_s > 0.0:
-                    sc = max(1.0, lim_s)
+                    # Normalize by lim_s (floored at 1e-3 so LP coefficients stay <= 1e3)
+                    # so HiGHS primal feasibility tolerance bounds f_p/env_lim - D directly in units of D.
+                    sc = max(1.0e-3, lim_s)
                     rr_d.extend([rc, rc])
                     cc_d.extend([v_idx, idx_tail])
                     vv_d.extend([1.0 / sc, -lim_s / sc])
@@ -2873,7 +3121,7 @@ def solve_rcot_lp(
             _add_group_lam([(idx_sp, idx_tail)], float(env.H_F_secondary))
         if env.H_F_all is not None and fixed_s is None:
             _add_group_lam([(idx_pp, idx_tail)], float(env.H_F_all))
-    elif cap_D is not None:
+    elif cap_D is not None and fixed_all is None:
         # Fixed D cap on group L1 sums (product bounds already in variable bounds)
         def _add_group_cap(col_slices: Sequence[tuple[int, int]], H_G: float) -> None:
             row = np.zeros(n_vars, dtype=np.float64)
@@ -2887,6 +3135,37 @@ def solve_rcot_lp(
             _add_group_cap([(idx_sp, idx_tail)], float(env.H_F_secondary))
         if env.H_F_all is not None and fixed_s is None:
             _add_group_cap([(idx_pp, idx_tail)], float(env.H_F_all))
+
+    # Generic sparse linear final-demand inequalities H f >= h -> -H (f+ - f-) <= -h
+    if spec.fd_ineq_matrix is not None:
+        H_mat = csr_matrix(spec.fd_ineq_matrix, dtype=np.float64)
+        H_shape = cast(tuple[int, int], H_mat.shape)
+        if H_mat.ndim != 2 or H_shape[1] != p:
+            raise ValueError(f"fd_ineq_matrix shape {H_shape} incompatible with P={p}")
+        if H_mat.nnz > 0 and not bool(np.all(np.isfinite(H_mat.data))):
+            raise ValueError("fd_ineq_matrix contains non-finite values")
+        m_h = int(H_shape[0])
+        h_rhs = (
+            np.zeros(m_h, dtype=np.float64)
+            if spec.fd_ineq_rhs is None
+            else np.asarray(spec.fd_ineq_rhs, dtype=np.float64).reshape(-1)
+        )
+        if h_rhs.size != m_h or not bool(np.all(np.isfinite(h_rhs))):
+            raise ValueError(f"fd_ineq_rhs shape/finiteness mismatch with fd_ineq_matrix ({m_h} rows)")
+        if m_h > 0:
+            H_csc = H_mat.tocsc()
+            H_p_csr = H_csc[:, p_idx].tocsr()
+            H_s_csr = H_csc[:, s_idx].tocsr()
+            h_parts: list[csr_matrix] = []
+            if m_eff > 0:
+                h_parts.append(csr_matrix((m_h, m_eff), dtype=np.float64))
+            h_parts.extend([-H_p_csr, H_p_csr, -H_s_csr, H_s_csr])
+            if has_lam_var or has_tau_var:
+                h_parts.append(csr_matrix((m_h, 1), dtype=np.float64))
+            H_full_blk = cast(csr_matrix, hstack(h_parts, format="csr"))
+            blk_h, rhs_h = _scale_rows(H_full_blk, -h_rhs / S)
+            base_ub_blocks.append(blk_h)
+            base_ub_rhs.append(rhs_h)
 
     # Sign guards: s_p (C_55 dx)_p >= 0 -> -G dx <= 0
     if M_sg_p is not None and M_sg_s is not None:
@@ -2991,6 +3270,8 @@ def solve_rcot_lp(
                 internal_lp_solves=internal_solves,
                 solve_seconds=perf_counter() - t0,
                 peak_rss_mb=_peak_rss_mb(),
+                requested_time_limit=float(time_limit),
+                solver_method_used=str(getattr(res, "solver_method_used", "")),
             )
 
         raw_sol = np.asarray(res.x, dtype=np.float64)
@@ -3102,6 +3383,7 @@ def solve_rcot_lp(
             return xi_l, dF_p_l, dF_s_l, tau_l, lp_u, recon_l, val_l
 
         xi_opt, dF_p, dF_s, tau_val, lp_obj_units, recon, val = _eval_lp_solution(res)
+        final_method = str(getattr(res, "solver_method_used", ""))
         if not val.passed and (deadline - perf_counter()) >= 5.0:
             internal_solves += 1
             res_ds = run_linprog_highs(
@@ -3114,6 +3396,7 @@ def solve_rcot_lp(
                     xi_opt, dF_p, dF_s, tau_val, lp_obj_units, recon, val = (
                         xi_ds, dF_p_ds, dF_s_ds, tau_ds, lp_u_ds, recon_ds, val_ds,
                     )
+                    final_method = str(getattr(res_ds, "solver_method_used", ""))
 
         status_out = "optimal" if val.passed else "solver_failed"
         msg_out = "Optimal and independently validated" if val.passed else f"Validation failed: {val.failed_checks}"
@@ -3134,6 +3417,8 @@ def solve_rcot_lp(
             internal_lp_solves=internal_solves,
             solve_seconds=perf_counter() - t0,
             peak_rss_mb=_peak_rss_mb(),
+            requested_time_limit=float(time_limit),
+            solver_method_used=final_method,
         )
 
     return RcotSolveResult(
@@ -3149,6 +3434,7 @@ def solve_rcot_lp(
         internal_lp_solves=internal_solves,
         solve_seconds=perf_counter() - t0,
         peak_rss_mb=_peak_rss_mb(),
+        requested_time_limit=float(time_limit),
     )
 
 
