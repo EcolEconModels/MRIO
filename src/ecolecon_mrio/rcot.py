@@ -2769,6 +2769,7 @@ def run_linprog_highs(
     *,
     time_limit: float = 60.0,
     prefer_simplex: bool = False,
+    tight_polish: bool = False,
     deadline: float | None = None,
 ) -> Any:
     """Solve LP with HiGHS under a strict cumulative time budget."""
@@ -2827,6 +2828,19 @@ def run_linprog_highs(
         "dual_feasibility_tolerance": 1.0e-6,
         "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
     }
+    base_opts_ipm_tight = {
+        "presolve": True,
+        "ipm_optimality_tolerance": 1.0e-8,
+        "primal_feasibility_tolerance": 1.0e-7,
+        "dual_feasibility_tolerance": 1.0e-7,
+        "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
+    }
+    base_opts_ds_pre_tight = {
+        "presolve": True,
+        "primal_feasibility_tolerance": 1.0e-7,
+        "dual_feasibility_tolerance": 1.0e-7,
+        "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
+    }
     base_opts_relaxed = {
         "presolve": False,
         "primal_feasibility_tolerance": 1.0e-5,
@@ -2834,8 +2848,13 @@ def run_linprog_highs(
         "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
     }
 
-    if prefer_simplex:
-        attempts: list[tuple[str, dict[str, Any]]] = (
+    if tight_polish:
+        attempts: list[tuple[str, dict[str, Any]]] = [
+            ("highs-ipm", base_opts_ipm_tight),
+            ("highs-ds", base_opts_ds_pre_tight),
+        ]
+    elif prefer_simplex:
+        attempts = (
             [("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_ds_pre), ("highs-ds", base_opts_relaxed)]
             if total_nnz >= 500_000
             else [("highs-ds", base_opts_ds_pre), ("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_relaxed)]
@@ -2846,6 +2865,13 @@ def run_linprog_highs(
         attempts = [("highs-ds", base_opts_ds_nopre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_pre)]
     else:
         attempts = [("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_nopre)]
+
+    # Scale objective vector to O(1) so dual feasibility tolerances are unit-invariant across
+    # physical objectives (kg GHG ~ 1e13, kt DEU ~ 1e7, dimensionless stretch ~ 1).
+    c_scale = float(np.max(np.abs(c_r))) if c_r.size > 0 else 1.0
+    if not math.isfinite(c_scale) or c_scale < 1.0:
+        c_scale = 1.0
+    c_solve = c_r / c_scale
 
     res: Any = None
     used_method = ""
@@ -2862,9 +2888,11 @@ def run_linprog_highs(
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=r"Unrecognized options detected:.*small_matrix_value.*")
             res = linprog(
-                c=c_r, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
+                c=c_solve, A_ub=A_ub_r, b_ub=b_ub, A_eq=A_eq_r, b_eq=b_eq, bounds=bnds_r,
                 method=method_name, options=opts,
             )
+        if res.success and res.fun is not None and c_scale != 1.0:
+            res.fun = float(res.fun) * c_scale
         if res.success or int(res.status) in (2, 3):
             break
 
@@ -3500,7 +3528,7 @@ def solve_rcot_lp(
             internal_solves += 1
             res_ds = run_linprog_highs(
                 c_obj, A_ub_mat, b_ub_vec, A_eq_mat, b_eq_vec, bounds,
-                time_limit=max(5.0, deadline - perf_counter()), prefer_simplex=True, deadline=deadline,
+                time_limit=max(5.0, deadline - perf_counter()), tight_polish=True, deadline=deadline,
             )
             if res_ds.success and res_ds.x is not None:
                 xi_ds, dF_p_ds, dF_s_ds, tau_ds, lp_u_ds, recon_ds, val_ds = _eval_lp_solution(res_ds)
