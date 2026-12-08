@@ -2769,6 +2769,7 @@ def run_linprog_highs(
     *,
     time_limit: float = 60.0,
     prefer_simplex: bool = False,
+    prefer_ipm: bool = False,
     tight_polish: bool = False,
     deadline: float | None = None,
 ) -> Any:
@@ -2859,6 +2860,10 @@ def run_linprog_highs(
             if total_nnz >= 500_000
             else [("highs-ds", base_opts_ds_pre), ("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_relaxed)]
         )
+    elif prefer_ipm and total_nnz >= 500_000:
+        # Dense reduced-space pressure LPs under true median objective scaling solve cleanly and
+        # reliably via presolved interior-point first, falling back to dual simplex if needed.
+        attempts = [("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_nopre), ("highs-ds", base_opts_ds_pre)]
     elif total_nnz >= 500_000:
         # Dense reduced-space MRIO LPs solve fastest via dual simplex without presolve; if simplex stalls,
         # hand the remaining budget directly to highs-ipm which avoids degenerate simplex cycling.
@@ -2871,7 +2876,7 @@ def run_linprog_highs(
     c_abs = np.abs(c_r)
     c_nz = c_abs[c_abs > 0.0]
     c_scale = float(np.median(c_nz)) if c_nz.size > 0 else 1.0
-    if not math.isfinite(c_scale) or c_scale < 1.0:
+    if not math.isfinite(c_scale) or c_scale <= 1.0e-30:
         c_scale = 1.0
     c_solve = c_r / c_scale
 
@@ -3132,7 +3137,10 @@ def solve_rcot_lp(
             c_obj[:m_eff] = ctx.rec_dists * (S / float(env.H_rec_all))
     elif spec.objective == "min_pressure":
         pi = int(spec.objective_pressure_idx)
-        obj_scale = float(pr_scales[pi])
+        v_abs = np.abs(pr_vecs[pi])
+        v_nz = v_abs[v_abs > 0.0]
+        med = float(np.median(v_nz)) if v_nz.size > 0 else 1.0
+        obj_scale = med if (math.isfinite(med) and med > 1.0e-30) else 1.0
         c_obj = pr_vecs[pi] / obj_scale
     elif spec.objective == "max_va":
         va0 = float(np.sum(model.y0_bal))
@@ -3395,6 +3403,7 @@ def solve_rcot_lp(
         res = run_linprog_highs(
             c_obj, A_ub_mat, b_ub_vec, A_eq_mat, b_eq_vec, bounds,
             time_limit=rem_budget, deadline=deadline,
+            prefer_ipm=(spec.objective == "min_pressure"),
         )
         if not res.success or res.x is None:
             last_status = _classify_highs_failure(res)

@@ -827,3 +827,75 @@ def test_run_linprog_highs_median_scaling_with_outlier_cost():
     assert np.allclose(res.x, np.array([0.0] + [1.0] * 10), atol=1.0e-7)
     assert abs(float(res.fun) - (-10.0)) <= 1.0e-6
 
+    # Sub-unit objectives must also scale up so median nonzero magnitude is O(1).
+    c_small = np.array([1.0] + [-1.0e-8] * 10, dtype=np.float64)
+    res_small = run_linprog_highs(c_small, None, None, None, None, bounds, time_limit=10.0, prefer_simplex=True)
+    assert res_small.success
+    assert np.allclose(res_small.x, np.array([0.0] + [1.0] * 10), atol=1.0e-7)
+    assert abs(float(res_small.fun) - (-1.0e-7)) <= 1.0e-12
+
+
+def test_solve_rcot_lp_min_pressure_median_scaling_with_outlier(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise solve_rcot_lp(objective='min_pressure') with a 1e8 outlier intensity."""
+    model, env, prim_mask = _toy_mrio(seed=29)
+    n = model.x0.size
+    # Inject a 1e8 outlier direct intensity on one non-primary cell while keeping other cells O(1).
+    pr_int = model.pressure_intensities.copy()
+    pr_int[1, 3] = 1.0e8
+    pr_int[2, 3] = 1.0e8 - pr_int[3, 3]
+    base_pr = pr_int @ model.x0
+    W_pr = solve_adjoint_leontief_parallel(model.A0, pr_int.T, workers=1, tol=1.0e-12)
+    model_out = replace(model, pressure_intensities=pr_int, baseline_pressure_totals=base_pr, W_pressures=W_pr)
+
+    ctx = build_rcot_active_context(
+        model_out,
+        env,
+        primary_product_mask=prim_mask,
+        recipe_sources=ALL_RECIPE_SOURCES,
+        min_peer_output=1.0,
+        min_peer_global_share=0.0,
+        min_nonzero_inputs=2,
+        workers=1,
+    )
+    C_tgt = model_out.R[:2, :].tocsr()
+    W_tgt = solve_adjoint_leontief_parallel(model_out.A0, C_tgt.T.toarray(), workers=1)
+    X0_p = np.asarray(model_out.R.dot(model_out.x0)).reshape(-1)
+    rhs = np.array([+0.02 * X0_p[0], -0.02 * X0_p[1]], dtype=np.float64)
+    spec = RcotLPProblemSpec(
+        objective="min_pressure",
+        objective_pressure_idx=1,
+        target_matrix=C_tgt,
+        target_rhs=rhs,
+        W_targets=W_tgt,
+        common_stretch_cap=1.5,
+        pressure_upper_bounds={0: 0.0, 2: 0.0, 3: 0.0},
+    )
+
+    seen_medians: list[float] = []
+    orig_highs = rcot_mod.run_linprog_highs
+
+    def _spy_highs(c, *args, **kwargs):
+        c_nz = np.abs(np.asarray(c, dtype=np.float64))
+        c_nz = c_nz[c_nz > 0.0]
+        if c_nz.size > 0:
+            seen_medians.append(float(np.median(c_nz)))
+        return orig_highs(c, *args, **kwargs)
+
+    monkeypatch.setattr(rcot_mod, "run_linprog_highs", _spy_highs)
+    res_std = solve_rcot_lp(model_out, ctx, env, spec, workers=1)
+    assert res_std.status == "optimal" and res_std.validation is not None and res_std.validation.passed
+    # Median nonzero objective coefficient passed from solve_rcot_lp must be ~1.0 (never crushed by max-norm).
+    assert seen_medians and all(abs(m - 1.0) <= 1.0e-12 for m in seen_medians)
+
+    # Cross-check against independent tight_polish highs-ipm optimum.
+    def _tight_highs(c, *args, **kwargs):
+        kwargs["tight_polish"] = True
+        return orig_highs(c, *args, **kwargs)
+
+    monkeypatch.setattr(rcot_mod, "run_linprog_highs", _tight_highs)
+    res_tight = solve_rcot_lp(model_out, ctx, env, spec, workers=1)
+    assert res_tight.status == "optimal" and res_tight.validation is not None and res_tight.validation.passed
+    scale = max(1.0, abs(res_std.objective_value), abs(res_tight.objective_value))
+    assert abs(res_std.objective_value - res_tight.objective_value) <= 1.0e-6 * scale
+
+
