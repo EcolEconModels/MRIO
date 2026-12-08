@@ -813,3 +813,17 @@ def test_pressure_fd_coeffs_exact_linear_accounting_and_fail_closed_guards() -> 
             replace(model_comb, pressure_fd_coeffs=bad_nan),
             env, primary_product_mask=prim_mask, workers=1,
         )
+
+
+def test_run_linprog_highs_median_scaling_with_outlier_cost():
+    """Median objective scaling must not mask O(1) columns behind a single 1e8 outlier."""
+    from ecolecon_mrio.rcot import run_linprog_highs
+
+    # Variable 0 has an extreme outlier cost (1e8); variables 1..10 have small O(1) negative costs.
+    c = np.array([1.0e8] + [-1.0] * 10, dtype=np.float64)
+    bounds = [(0.0, 1.0)] * 11
+    res = run_linprog_highs(c, None, None, None, None, bounds, time_limit=10.0, prefer_simplex=True)
+    assert res.success
+    assert np.allclose(res.x, np.array([0.0] + [1.0] * 10), atol=1.0e-7)
+    assert abs(float(res.fun) - (-10.0)) <= 1.0e-6
+

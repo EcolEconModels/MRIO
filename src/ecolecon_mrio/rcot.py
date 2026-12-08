@@ -2812,20 +2812,20 @@ def run_linprog_highs(
     base_opts_ds_nopre = {
         "presolve": False,
         "primal_feasibility_tolerance": 1.0e-6,
-        "dual_feasibility_tolerance": 1.0e-6,
+        "dual_feasibility_tolerance": 1.0e-7,
         "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
     }
     base_opts_ds_pre = {
         "presolve": True,
         "primal_feasibility_tolerance": 1.0e-6,
-        "dual_feasibility_tolerance": 1.0e-6,
+        "dual_feasibility_tolerance": 1.0e-7,
         "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
     }
     base_opts_ipm = {
         "presolve": True,
-        "ipm_optimality_tolerance": 1.0e-7,
+        "ipm_optimality_tolerance": 1.0e-8,
         "primal_feasibility_tolerance": 1.0e-6,
-        "dual_feasibility_tolerance": 1.0e-6,
+        "dual_feasibility_tolerance": 1.0e-7,
         "small_matrix_value": HIGHS_SMALL_MATRIX_VALUE,
     }
     base_opts_ipm_tight = {
@@ -2866,9 +2866,11 @@ def run_linprog_highs(
     else:
         attempts = [("highs-ds", base_opts_ds_pre), ("highs-ipm", base_opts_ipm), ("highs-ds", base_opts_ds_nopre)]
 
-    # Scale objective vector to O(1) so dual feasibility tolerances are unit-invariant across
-    # physical objectives (kg GHG ~ 1e13, kt DEU ~ 1e7, dimensionless stretch ~ 1).
-    c_scale = float(np.max(np.abs(c_r))) if c_r.size > 0 else 1.0
+    # Scale objective vector by the median nonzero magnitude (not max) so typical columns remain O(1)
+    # and outlier intensities do not crush normal reduced costs below dual_feasibility_tolerance.
+    c_abs = np.abs(c_r)
+    c_nz = c_abs[c_abs > 0.0]
+    c_scale = float(np.median(c_nz)) if c_nz.size > 0 else 1.0
     if not math.isfinite(c_scale) or c_scale < 1.0:
         c_scale = 1.0
     c_solve = c_r / c_scale
